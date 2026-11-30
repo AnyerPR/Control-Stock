@@ -300,6 +300,298 @@ export function mergeDepartamentosSinDuplicados(
 }
 
 /**
+ * Envuelve una operación de escritura/transacción de Firestore con un tiempo límite máximo
+ * para evitar que el botón "Guardar" quede congelado en "Guardando..." cuando el stream
+ * de Firestore entra en backoff por cuota diaria agotada o latencia de red.
+ */
+export async function withFirestoreTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number = 2800
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const timeoutErr: any = new Error(
+        "Tiempo de espera de sincronización con Firestore agotado (respaldo local activo)."
+      );
+      timeoutErr.code = "deadline-exceeded";
+      reject(timeoutErr);
+    }, timeoutMs);
+
+    operation
+      .then((res) => {
+        clearTimeout(timer);
+        resolve(res);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+/**
+ * Crea un departamento nuevo validando que no exista duplicado (insensible a mayúsculas, acentos y alias),
+ * lo persiste inmediatamente en localStorage y sincroniza con Firestore sin bloquear la interfaz.
+ */
+export async function crearDepartamentoSinDuplicados(params: {
+  nombre: string;
+  existingDepartamentos?: Departamento[];
+  departamentosActuales?: Departamento[];
+  sedeId?: string;
+}): Promise<{
+  exito: boolean;
+  yaExistia: boolean;
+  departamento?: Departamento;
+  listaActualizada: Departamento[];
+  error?: string;
+}> {
+  const tenant = (params.sedeId || getActiveFarmaciaId() || DEFAULT_FARMACIA_ID).trim();
+  const rawName = String(params.nombre || "").trim().replace(/\s+/g, " ");
+  let storedDepts: Departamento[] = [];
+  if (typeof window !== "undefined" && window.localStorage) {
+    try {
+      const raw = localStorage.getItem("offline_departamentos");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) storedDepts = parsed;
+      }
+    } catch {}
+  }
+
+  const inputDepts = params.existingDepartamentos || params.departamentosActuales || [];
+  const baseList = mergeDepartamentosSinDuplicados([...inputDepts, ...storedDepts]);
+
+  if (!rawName) {
+    return {
+      exito: false,
+      yaExistia: false,
+      listaActualizada: baseList,
+      error: "El nombre del departamento es obligatorio."
+    };
+  }
+
+  const formattedName = formatDepartamentoNombre(rawName);
+  const targetKey = getCanonicalDepartamentoKey(formattedName);
+
+  const existing = baseList.find((d) => getCanonicalDepartamentoKey(d.nombre) === targetKey);
+  if (existing) {
+    if (existing.activo === false) {
+      const reactivated: Departamento = { ...existing, activo: true };
+      const updatedList = mergeDepartamentosSinDuplicados(
+        baseList.map((d) => (d.id === existing.id ? reactivated : d))
+      );
+      if (typeof window !== "undefined" && window.localStorage) {
+        try {
+          localStorage.setItem("offline_departamentos", JSON.stringify(updatedList));
+          window.dispatchEvent(new Event("offline_departamentos_update"));
+        } catch {}
+      }
+      return {
+        exito: true,
+        yaExistia: true,
+        departamento: reactivated,
+        listaActualizada: updatedList
+      };
+    }
+    return {
+      exito: true,
+      yaExistia: true,
+      departamento: existing,
+      listaActualizada: baseList
+    };
+  }
+
+  const deptId = getCanonicalDepartamentoId(formattedName);
+  const newDept: Departamento = {
+    id: deptId,
+    nombre: formattedName,
+    activo: true,
+    createdAt: Date.now()
+  };
+
+  const nextList = mergeDepartamentosSinDuplicados([...baseList, newDept]);
+
+  if (typeof window !== "undefined" && window.localStorage) {
+    try {
+      localStorage.setItem("offline_departamentos", JSON.stringify(nextList));
+      window.dispatchEvent(new Event("offline_departamentos_update"));
+    } catch {}
+  }
+
+  const canSyncFirestore = typeof window !== "undefined" && window.location.protocol !== "file:";
+  if (canSyncFirestore) {
+    try {
+      await withFirestoreTimeout(
+        setDoc(doc(tenantCollection("departamentos", tenant), deptId), newDept, { merge: true }),
+        2500
+      );
+    } catch (err) {
+      console.warn("Aviso al sincronizar nuevo departamento en Firestore (respaldo local activo):", err);
+    }
+  }
+
+  return {
+    exito: true,
+    yaExistia: false,
+    departamento: newDept,
+    listaActualizada: nextList
+  };
+}
+
+/**
+ * Edita/renombra un departamento existente y actualiza automáticamente la referencia de departamento
+ * en todos los responsables y subalternos asociados para mantener la integridad organizativa.
+ */
+export async function renombrarDepartamentoYAsociaciones(params: {
+  departamentoActualNombreOrId?: string;
+  departamentoId?: string;
+  nombreAnterior?: string;
+  nuevoNombre: string;
+  existingDepartamentos?: Departamento[];
+  departamentosActuales?: Departamento[];
+  existingResponsables?: ResponsableDepartamento[];
+  responsablesActuales?: ResponsableDepartamento[];
+  sedeId?: string;
+}): Promise<{
+  exito: boolean;
+  departamento?: Departamento;
+  listaDepartamentos: Departamento[];
+  departamentosActualizados: Departamento[];
+  listaResponsables: ResponsableDepartamento[];
+  responsablesActualizados: ResponsableDepartamento[];
+  error?: string;
+}> {
+  const tenant = (params.sedeId || getActiveFarmaciaId() || DEFAULT_FARMACIA_ID).trim();
+  const rawNew = String(params.nuevoNombre || "").trim().replace(/\s+/g, " ");
+  const inputDepts = params.existingDepartamentos || params.departamentosActuales || [];
+  const currentDepts = mergeDepartamentosSinDuplicados(inputDepts);
+  const currentResps =
+    params.existingResponsables || params.responsablesActuales || loadLocalResponsables(tenant);
+
+  const refTarget = String(
+    params.departamentoActualNombreOrId || params.departamentoId || params.nombreAnterior || ""
+  ).trim();
+
+  if (!refTarget || !rawNew) {
+    return {
+      exito: false,
+      listaDepartamentos: currentDepts,
+      departamentosActualizados: currentDepts,
+      listaResponsables: currentResps,
+      responsablesActualizados: currentResps,
+      error: "Debe indicar el departamento actual y el nuevo nombre."
+    };
+  }
+
+  const targetDept = currentDepts.find(
+    (d) =>
+      d.id === refTarget ||
+      d.id === params.departamentoId ||
+      getCanonicalDepartamentoKey(d.nombre) ===
+        getCanonicalDepartamentoKey(params.nombreAnterior || refTarget)
+  );
+
+  if (!targetDept) {
+    return {
+      exito: false,
+      listaDepartamentos: currentDepts,
+      departamentosActualizados: currentDepts,
+      listaResponsables: currentResps,
+      responsablesActualizados: currentResps,
+      error: "No se encontró el departamento que desea editar."
+    };
+  }
+
+  const formattedNew = formatDepartamentoNombre(rawNew);
+  const newKey = getCanonicalDepartamentoKey(formattedNew);
+  const oldKey = getCanonicalDepartamentoKey(targetDept.nombre);
+
+  const duplicateOther = currentDepts.find(
+    (d) =>
+      d.id !== targetDept.id &&
+      getCanonicalDepartamentoKey(d.nombre) !== oldKey &&
+      getCanonicalDepartamentoKey(d.nombre) === newKey
+  );
+
+  if (duplicateOther) {
+    return {
+      exito: false,
+      listaDepartamentos: currentDepts,
+      departamentosActualizados: currentDepts,
+      listaResponsables: currentResps,
+      responsablesActualizados: currentResps,
+      error: `Ya existe otro departamento registrado como "${duplicateOther.nombre}".`
+    };
+  }
+
+  const updatedDeptObj: Departamento = {
+    ...targetDept,
+    nombre: formattedNew
+  };
+
+  const updatedDepts = mergeDepartamentosSinDuplicados(
+    currentDepts.map((d) =>
+      d.id === targetDept.id || getCanonicalDepartamentoKey(d.nombre) === oldKey
+        ? updatedDeptObj
+        : d
+    )
+  );
+
+  if (typeof window !== "undefined" && window.localStorage) {
+    try {
+      localStorage.setItem("offline_departamentos", JSON.stringify(updatedDepts));
+      window.dispatchEvent(new Event("offline_departamentos_update"));
+    } catch {}
+  }
+
+  // Actualizar responsables y subalternos que pertenecían al departamento editado
+  const updatedResps = currentResps.map((r) => {
+    if (
+      r.departamentoId === targetDept.id ||
+      getCanonicalDepartamentoKey(r.departamentoNombre) === oldKey
+    ) {
+      return sanitizeResponsableItem(
+        {
+          ...r,
+          departamentoId: targetDept.id,
+          departamentoNombre: formattedNew,
+          updatedAt: Date.now()
+        },
+        tenant
+      );
+    }
+    return sanitizeResponsableItem(r, tenant);
+  });
+
+  await persistConsumosConfig(updatedResps, loadLocalTiposConsumo(tenant), tenant);
+
+  const canSyncFirestore = typeof window !== "undefined" && window.location.protocol !== "file:";
+  if (canSyncFirestore) {
+    try {
+      await withFirestoreTimeout(
+        setDoc(
+          doc(tenantCollection("departamentos", tenant), targetDept.id),
+          updatedDeptObj,
+          { merge: true }
+        ),
+        2500
+      );
+    } catch (err) {
+      console.warn("Aviso actualizando departamento en Firestore:", err);
+    }
+  }
+
+  return {
+    exito: true,
+    departamento: updatedDeptObj,
+    listaDepartamentos: updatedDepts,
+    departamentosActualizados: updatedDepts,
+    listaResponsables: updatedResps,
+    responsablesActualizados: updatedResps
+  };
+}
+
+/**
  * Buscador inteligente de departamentos:
  * - Insensible a acentos/diacríticos («Administración» == «Administracion»)
  * - Insensible a mayúsculas y minúsculas
@@ -770,17 +1062,20 @@ export async function persistConsumosConfig(
     try {
       const firestoreSafeResp = JSON.parse(JSON.stringify(cleanResp));
       const firestoreSafeTipos = JSON.parse(JSON.stringify(cleanTipos));
-      await setDoc(
-        tenantDoc("configuracion", "consumos_config", tenant),
-        {
-          responsables: firestoreSafeResp,
-          tiposConsumo: firestoreSafeTipos,
-          updatedAt: Date.now()
-        },
-        { merge: true }
+      await withFirestoreTimeout(
+        setDoc(
+          tenantDoc("configuracion", "consumos_config", tenant),
+          {
+            responsables: firestoreSafeResp,
+            tiposConsumo: firestoreSafeTipos,
+            updatedAt: Date.now()
+          },
+          { merge: true }
+        ),
+        2500
       );
     } catch (err) {
-      console.warn("Aviso al sincronizar configuración de consumos en Firestore:", err);
+      console.warn("Aviso al sincronizar configuración de consumos en Firestore (respaldo local activo):", err);
     }
   }
 }
@@ -1588,90 +1883,96 @@ export async function registrarConsumoAtomico(params: {
     if (descontar) {
       const uniqueCodes = Array.from(new Set<string>(consumoDoc.items.map((it) => it.productoCodigo)));
 
-      await runTransaction(db, async (transaction) => {
-        const prodSnaps = await Promise.all(
-          uniqueCodes.map((code) =>
-            transaction.get(tenantDoc("productos", code.replace(/\//g, "_"), tenant))
-          )
-        );
+      await withFirestoreTimeout(
+        runTransaction(db, async (transaction) => {
+          const prodSnaps = await Promise.all(
+            uniqueCodes.map((code) =>
+              transaction.get(tenantDoc("productos", code.replace(/\//g, "_"), tenant))
+            )
+          );
 
-        const serverProdsMap = new Map<string, Producto>();
-        prodSnaps.forEach((snap, idx) => {
-          const code = uniqueCodes[idx];
-          if (!snap.exists()) {
-            throw new Error(`El producto "${code}" no existe en el servidor.`);
-          }
-          serverProdsMap.set(code, snap.data() as Producto);
-        });
-
-        // Verificar y descontar por cada ítem del consumo
-        for (const item of consumoDoc.items) {
-          const serverProd = serverProdsMap.get(item.productoCodigo);
-          if (!serverProd) {
-            throw new Error(`Producto "${item.productoNombre}" no encontrado en el servidor.`);
-          }
-          const targetLot = (serverProd.lotes || []).find((l) => l.id === item.loteId);
-          if (!targetLot) {
-            throw new Error(`Lote "${item.numeroLote}" de "${item.productoNombre}" no encontrado en el servidor.`);
-          }
-          const serverSis = Number(targetLot.cantidad || 0);
-          const serverFis = targetLot.cantidadF !== undefined ? Number(targetLot.cantidadF) : serverSis;
-          const reqQty = Number(item.cantidadEntregada || 0);
-
-          if (reqQty <= 0 || reqQty > serverSis || reqQty > serverFis) {
-            throw new Error(
-              `Stock insuficiente en el servidor para "${item.productoNombre}" (Lote ${item.numeroLote}). Solicitado: ${reqQty} und. | Disponible Sistema: ${serverSis} und. | Físico: ${serverFis} und.`
-            );
-          }
-
-          targetLot.cantidad = serverSis - reqQty;
-          targetLot.cantidadF = serverFis - reqQty;
-        }
-
-        // Persistir productos actualizados
-        for (const [code, updatedProd] of serverProdsMap.entries()) {
-          const prodRef = tenantDoc("productos", code.replace(/\//g, "_"), tenant);
-          transaction.set(prodRef, {
-            ...updatedProd,
-            verificado: false,
-            updatedAt: consumoDoc.timestamp
+          const serverProdsMap = new Map<string, Producto>();
+          prodSnaps.forEach((snap, idx) => {
+            const code = uniqueCodes[idx];
+            if (!snap.exists()) {
+              throw new Error(`El producto "${code}" no existe en el servidor.`);
+            }
+            serverProdsMap.set(code, snap.data() as Producto);
           });
-        }
 
-        // Persistir movimientos de salida vinculados al consumo
-        for (const mov of movimientos) {
-          const movRef = tenantDoc("movimientos", mov.id, tenant);
-          const cleanMov = JSON.parse(JSON.stringify(mov));
-          transaction.set(movRef, cleanMov);
-        }
+          // Verificar y descontar por cada ítem del consumo
+          for (const item of consumoDoc.items) {
+            const serverProd = serverProdsMap.get(item.productoCodigo);
+            if (!serverProd) {
+              throw new Error(`Producto "${item.productoNombre}" no encontrado en el servidor.`);
+            }
+            const targetLot = (serverProd.lotes || []).find((l) => l.id === item.loteId);
+            if (!targetLot) {
+              throw new Error(`Lote "${item.numeroLote}" de "${item.productoNombre}" no encontrado en el servidor.`);
+            }
+            const serverSis = Number(targetLot.cantidad || 0);
+            const serverFis = targetLot.cantidadF !== undefined ? Number(targetLot.cantidadF) : serverSis;
+            const reqQty = Number(item.cantidadEntregada || 0);
 
-        // Persistir registro de consumos dentro de la colección autorizada /configuracion/registro_consumos
-        const regRef = tenantDoc("configuracion", "registro_consumos", tenant);
-        const cleanConsumosList = JSON.parse(
-          JSON.stringify(memResult.consumosActualizados.slice(0, 500))
-        );
-        transaction.set(
-          regRef,
-          {
-            consumos: cleanConsumosList,
-            updatedAt: consumoDoc.timestamp
-          },
-          { merge: true }
-        );
-      });
+            if (reqQty <= 0 || reqQty > serverSis || reqQty > serverFis) {
+              throw new Error(
+                `Stock insuficiente en el servidor para "${item.productoNombre}" (Lote ${item.numeroLote}). Solicitado: ${reqQty} und. | Disponible Sistema: ${serverSis} und. | Físico: ${serverFis} und.`
+              );
+            }
+
+            targetLot.cantidad = serverSis - reqQty;
+            targetLot.cantidadF = serverFis - reqQty;
+          }
+
+          // Persistir productos actualizados
+          for (const [code, updatedProd] of serverProdsMap.entries()) {
+            const prodRef = tenantDoc("productos", code.replace(/\//g, "_"), tenant);
+            transaction.set(prodRef, {
+              ...updatedProd,
+              verificado: false,
+              updatedAt: consumoDoc.timestamp
+            });
+          }
+
+          // Persistir movimientos de salida vinculados al consumo
+          for (const mov of movimientos) {
+            const movRef = tenantDoc("movimientos", mov.id, tenant);
+            const cleanMov = JSON.parse(JSON.stringify(mov));
+            transaction.set(movRef, cleanMov);
+          }
+
+          // Persistir registro de consumos dentro de la colección autorizada /configuracion/registro_consumos
+          const regRef = tenantDoc("configuracion", "registro_consumos", tenant);
+          const cleanConsumosList = JSON.parse(
+            JSON.stringify(memResult.consumosActualizados.slice(0, 500))
+          );
+          transaction.set(
+            regRef,
+            {
+              consumos: cleanConsumosList,
+              updatedAt: consumoDoc.timestamp
+            },
+            { merge: true }
+          );
+        }),
+        3500
+      );
     } else {
       // El inventario ya fue descontado por la transacción del Pedido/Solicitud; solo guardamos el registro de consumo
       const regRef = tenantDoc("configuracion", "registro_consumos", tenant);
       const cleanConsumosList = JSON.parse(
         JSON.stringify(memResult.consumosActualizados.slice(0, 500))
       );
-      await setDoc(
-        regRef,
-        {
-          consumos: cleanConsumosList,
-          updatedAt: consumoDoc.timestamp
-        },
-        { merge: true }
+      await withFirestoreTimeout(
+        setDoc(
+          regRef,
+          {
+            consumos: cleanConsumosList,
+            updatedAt: consumoDoc.timestamp
+          },
+          { merge: true }
+        ),
+        3000
       );
     }
 
@@ -1778,13 +2079,16 @@ export async function agregarNotaCorreccionConsumo(params: {
   if (canSyncFirestore) {
     try {
       const cleanConsumosList = JSON.parse(JSON.stringify(nextList.slice(0, 500)));
-      await setDoc(
-        tenantDoc("configuracion", "registro_consumos", tenant),
-        {
-          consumos: cleanConsumosList,
-          updatedAt: Date.now()
-        },
-        { merge: true }
+      await withFirestoreTimeout(
+        setDoc(
+          tenantDoc("configuracion", "registro_consumos", tenant),
+          {
+            consumos: cleanConsumosList,
+            updatedAt: Date.now()
+          },
+          { merge: true }
+        ),
+        2500
       );
     } catch (err) {
       console.warn("Aviso al guardar nota de corrección en Firestore:", err);

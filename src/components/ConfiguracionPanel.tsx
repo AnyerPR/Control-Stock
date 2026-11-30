@@ -26,6 +26,7 @@ import {
   CategoriaConsumo
 } from "../types";
 import {
+  crearDepartamentoSinDuplicados,
   ensureDefaultTiposConsumoPresent,
   ensureLicIrisAybarPresent,
   formatDepartamentoNombre,
@@ -40,6 +41,7 @@ import {
   normalizeTextToken,
   persistConsumosConfig,
   registrarNuevoResponsableRapido,
+  renombrarDepartamentoYAsociaciones,
   sanitizeResponsableItem,
   saveLocalResponsables,
   saveLocalTiposConsumo
@@ -320,7 +322,6 @@ export default function ConfiguracionPanel({
         return;
       }
       setResponsablesList(res.listaActualizada);
-      await persistConsumosConfig(res.listaActualizada, tiposConsumoList, activeFarmaciaId);
       setNewRespNombre("");
       setNewRespCargo("");
       setNewRespTelefono("");
@@ -885,38 +886,25 @@ export default function ConfiguracionPanel({
       return;
     }
 
-    const formattedName = formatDepartamentoNombre(rawName);
-    const id = getCanonicalDepartamentoId(formattedName);
-
     setCreatingDept(true);
     playSound("action");
 
     try {
-      const newDept: Departamento = {
-        id,
-        nombre: formattedName,
-        activo: true,
-        createdAt: Date.now()
-      };
+      const res = await crearDepartamentoSinDuplicados({
+        nombre: rawName,
+        existingDepartamentos: mergedDepartamentos,
+        sedeId: activeFarmaciaId
+      });
 
-      const nextList = mergeDepartamentosSinDuplicados([...mergedDepartamentos, newDept]);
-      try {
-        localStorage.setItem("offline_departamentos", JSON.stringify(nextList));
-        window.dispatchEvent(new Event("offline_departamentos_update"));
-      } catch {}
-
-      if (!isLocalFileMode) {
-        try {
-          const colRef = tenantCollection("departamentos");
-          await setDoc(doc(colRef, id), newDept, { merge: true });
-        } catch (err) {
-          console.warn("Aviso guardando departamento en Firestore (respaldo local activo):", err);
-        }
+      if (!res.exito || !res.departamento) {
+        playSound("negative");
+        showToast(res.error || "Error al crear el departamento.");
+        return;
       }
 
       setNewDeptName("");
       playSound("positive");
-      showToast(`Departamento "${formattedName}" creado y registrado en Configuración.`);
+      showToast(`Departamento "${res.departamento.nombre}" creado y registrado en Configuración.`);
     } catch (err) {
       console.error("Error creating department:", err);
       showToast("Error al crear el departamento.");
@@ -931,45 +919,30 @@ export default function ConfiguracionPanel({
     const rawName = editDeptName.trim();
     if (!rawName) return;
 
-    const normName = getCanonicalDepartamentoKey(rawName);
-    if (
-      mergedDepartamentos.some(
-        (d) => d.id !== editingDept.id && getCanonicalDepartamentoKey(d.nombre) === normName
-      )
-    ) {
-      playSound("negative");
-      showToast("Ya existe otro departamento con ese nombre (no se permiten duplicados).");
-      return;
-    }
-
-    const formattedName = formatDepartamentoNombre(rawName);
-
     setUpdatingDept(true);
     playSound("action");
 
     try {
-      const updatedList = mergeDepartamentosSinDuplicados(
-        mergedDepartamentos.map((d) =>
-          d.id === editingDept.id ? { ...d, nombre: formattedName } : d
-        )
-      );
-      try {
-        localStorage.setItem("offline_departamentos", JSON.stringify(updatedList));
-        window.dispatchEvent(new Event("offline_departamentos_update"));
-      } catch {}
+      const res = await renombrarDepartamentoYAsociaciones({
+        departamentoActualNombreOrId: editingDept.id,
+        nuevoNombre: rawName,
+        existingDepartamentos: mergedDepartamentos,
+        existingResponsables: responsablesList,
+        sedeId: activeFarmaciaId
+      });
 
-      if (!isLocalFileMode) {
-        try {
-          const docRef = tenantDoc("departamentos", editingDept.id);
-          await setDoc(docRef, { ...editingDept, nombre: formattedName }, { merge: true });
-        } catch (err) {
-          console.warn("Aviso actualizando departamento en Firestore (respaldo local activo):", err);
-        }
+      if (!res.exito) {
+        playSound("negative");
+        showToast(res.error || "No se pudo actualizar el departamento.");
+        return;
       }
 
+      setResponsablesList(res.listaResponsables);
       setEditingDept(null);
       playSound("positive");
-      showToast("Nombre del departamento actualizado.");
+      showToast(
+        `Departamento actualizado a "${res.departamento?.nombre}" y sincronizado con sus responsables.`
+      );
     } catch (err) {
       console.error("Error editing department:", err);
       showToast("Error al actualizar el departamento.");

@@ -18,6 +18,7 @@ import {
   agregarNotaCorreccionConsumo,
   buscarDepartamentosInteligente,
   calcularResumenPorDepartamento,
+  crearDepartamentoSinDuplicados,
   ensureDefaultTiposConsumoPresent,
   ensureLicIrisAybarPresent,
   formatDepartamentoNombre,
@@ -36,11 +37,13 @@ import {
   persistConsumosConfig,
   registrarConsumoAtomico,
   registrarNuevoResponsableRapido,
+  renombrarDepartamentoYAsociaciones,
   saveLocalConsumos,
   saveLocalResponsables,
   saveLocalTiposConsumo,
   validarRelacionResponsableDepartamento,
-  validateConsumoOperation
+  validateConsumoOperation,
+  withFirestoreTimeout
 } from "../utils/consumosUtils";
 import {
   TipoReporteConsumoExport,
@@ -60,6 +63,7 @@ import {
   ChevronDown,
   ChevronRight,
   ClipboardCheck,
+  Edit2,
   Eye,
   FileDown,
   FileText,
@@ -322,11 +326,26 @@ export default function ConsumosPanel({
     initialConsumosDraft.selectedResponsableId || ""
   );
 
-  // Ventana emergente tipo UserForm cuando se presiona "Confirmar consumo" sin haber seleccionado departamento
+  // Ventana emergente tipo UserForm cuando se presiona "Confirmar consumo" sin haber seleccionado departamento o responsable
   const [showSelectDeptModal, setShowSelectDeptModal] = useState<boolean>(false);
   const [modalDeptSearchQuery, setModalDeptSearchQuery] = useState<string>("");
   const [modalSelectedDept, setModalSelectedDept] = useState<string>("");
   const [modalSelectedRespId, setModalSelectedRespId] = useState<string>("");
+
+  // Sub-formularios dentro de la ventana emergente tipo UserForm (crear departamento y crear responsable sin salir)
+  const [showModalCreateDeptForm, setShowModalCreateDeptForm] = useState<boolean>(false);
+  const [modalNewDeptNameInput, setModalNewDeptNameInput] = useState<string>("");
+  const [showModalNuevoRespForm, setShowModalNuevoRespForm] = useState<boolean>(false);
+  const [modalNuevoRespNombre, setModalNuevoRespNombre] = useState<string>("");
+  const [modalNuevoRespCargo, setModalNuevoRespCargo] = useState<string>("");
+  const [modalNuevoRespTelefono, setModalNuevoRespTelefono] = useState<string>("");
+  const [modalNuevoRespEsSubalterno, setModalNuevoRespEsSubalterno] = useState<boolean>(false);
+  const [modalNuevoRespSuperiorId, setModalNuevoRespSuperiorId] = useState<string>("");
+
+  // Edición rápida de nombre de departamento seleccionado
+  const [editingDeptInline, setEditingDeptInline] = useState<boolean>(false);
+  const [editDeptInlineName, setEditDeptInlineName] = useState<string>("");
+  const [savingEditDeptInline, setSavingEditDeptInline] = useState<boolean>(false);
 
   const [asignacionEspecialAdmin, setAsignacionEspecialAdmin] = useState<boolean>(
     Boolean(initialConsumosDraft.asignacionEspecialAdmin)
@@ -489,42 +508,19 @@ export default function ConsumosPanel({
         .replace(/^-|-$/g, "");
 
       // 1. Si se solicitó desde el buscador de Departamento Destinatario *, crear/seleccionar el Departamento
+      let deptResultName = "";
       if (options.createDeptAndSelect) {
-        const formattedDeptName = formatDepartamentoNombre(name);
-        const existingDept = departamentosDisponibles.find(
-          (d) => getCanonicalDepartamentoKey(d.nombre) === getCanonicalDepartamentoKey(formattedDeptName)
-        );
-        if (existingDept) {
-          setSelectedDepartamento(existingDept.nombre);
-        } else {
-          const deptId = getCanonicalDepartamentoId(formattedDeptName);
-          const newDept: Departamento = {
-            id: deptId,
-            nombre: formattedDeptName,
-            activo: true,
-            createdAt: Date.now()
-          };
-
-          setLocalCreatedDepts((prev) => mergeDepartamentosSinDuplicados([...prev, newDept]));
-          setSelectedDepartamento(newDept.nombre);
-
-          if (typeof window !== "undefined" && window.localStorage) {
-            try {
-              const currentDepts = mergeDepartamentosSinDuplicados([
-                ...departamentosDisponibles,
-                newDept
-              ]);
-              localStorage.setItem("offline_departamentos", JSON.stringify(currentDepts));
-              window.dispatchEvent(new Event("offline_departamentos_update"));
-            } catch {}
-          }
-
-          if (!isLocalFileMode) {
-            try {
-              await setDoc(doc(tenantCollection("departamentos", activeSedeId), deptId), newDept, { merge: true });
-            } catch (err) {
-              console.warn("Aviso guardando nuevo departamento en Firestore:", err);
-            }
+        const resDept = await crearDepartamentoSinDuplicados({
+          nombre: name,
+          departamentosActuales: departamentosDisponibles,
+          sedeId: activeSedeId
+        });
+        setLocalCreatedDepts(resDept.listaActualizada);
+        if (resDept.departamento) {
+          deptResultName = resDept.departamento.nombre;
+          setSelectedDepartamento(resDept.departamento.nombre);
+          if (showSelectDeptModal) {
+            setModalSelectedDept(resDept.departamento.nombre);
           }
         }
       }
@@ -561,7 +557,10 @@ export default function ConsumosPanel({
 
           if (!isLocalFileMode) {
             try {
-              await setDoc(doc(tenantCollection("catalogos", activeSedeId), catId), newCat);
+              await withFirestoreTimeout(
+                setDoc(doc(tenantCollection("catalogos", activeSedeId), catId), newCat),
+                2500
+              );
             } catch (err) {
               console.warn("Aviso guardando nuevo catálogo en Firestore:", err);
             }
@@ -574,14 +573,52 @@ export default function ConsumosPanel({
       setCatalogSearchQuery("");
       playSound("positive");
       showToast(
-        options.createDeptAndSelect && options.addCatalogToSearch === false
-          ? `Departamento "${name}" creado y seleccionado en Consumos.`
-          : options.createDeptAndSelect
-          ? `Departamento "${name}" creado y seleccionado en Consumos.`
+        options.createDeptAndSelect
+          ? `Departamento "${deptResultName || formatDepartamentoNombre(name)}" creado y seleccionado en Consumos.`
           : `Catálogo "${name}" creado y añadido al buscador de Consumos.`
       );
     } finally {
       setCreatingCatalogInPlace(false);
+    }
+  };
+
+  // Editar nombre del departamento actualmente seleccionado mantendo sus responsables y subalternos
+  const handleSaveEditDeptInline = async (e?: React.FormEvent) => {
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    if (!selectedDepartamento || !editDeptInlineName.trim() || savingEditDeptInline) return;
+
+    const currentDeptObj = departamentosDisponibles.find(
+      (d) => getCanonicalDepartamentoKey(d.nombre) === getCanonicalDepartamentoKey(selectedDepartamento)
+    );
+    const deptId = currentDeptObj?.id || getCanonicalDepartamentoId(selectedDepartamento);
+
+    setSavingEditDeptInline(true);
+    try {
+      const res = await renombrarDepartamentoYAsociaciones({
+        departamentoId: deptId,
+        nombreAnterior: selectedDepartamento,
+        nuevoNombre: editDeptInlineName.trim(),
+        departamentosActuales: departamentosDisponibles,
+        responsablesActuales: responsables,
+        sedeId: activeSedeId
+      });
+
+      if (!res.exito || !res.departamento) {
+        playSound("negative");
+        showToast(res.error || "No se pudo actualizar el departamento.");
+        return;
+      }
+
+      setLocalCreatedDepts(res.departamentosActualizados);
+      setResponsables(res.responsablesActualizados);
+      setSelectedDepartamento(res.departamento.nombre);
+      setNuevoRespDept(res.departamento.nombre);
+      setEditingDeptInline(false);
+      setEditDeptInlineName("");
+      playSound("positive");
+      showToast(`Departamento actualizado a "${res.departamento.nombre}" conservando su personal.`);
+    } finally {
+      setSavingEditDeptInline(false);
     }
   };
 
@@ -595,7 +632,9 @@ export default function ConsumosPanel({
   const [nuevoRespCargo, setNuevoRespCargo] = useState<string>(
     initialConsumosDraft.nuevoRespCargo || ""
   );
-  const [nuevoRespDept, setNuevoRespDept] = useState<string>(selectedDepartamento);
+  const [nuevoRespDept, setNuevoRespDept] = useState<string>(
+    selectedDepartamento || departamentosDisponibles[0]?.nombre || "Enfermería"
+  );
   const [nuevoRespTelefono, setNuevoRespTelefono] = useState<string>(
     initialConsumosDraft.nuevoRespTelefono || ""
   );
@@ -608,14 +647,49 @@ export default function ConsumosPanel({
   const [savingNuevoResp, setSavingNuevoResp] = useState<boolean>(false);
 
   useEffect(() => {
-    setNuevoRespDept(selectedDepartamento);
+    if (selectedDepartamento && selectedDepartamento.trim()) {
+      setNuevoRespDept(selectedDepartamento);
+    }
   }, [selectedDepartamento]);
+
+  // Garantiza que el departamento usado en el formulario "Nuevo Responsable" nunca sea cadena vacía
+  const effectiveNuevoRespDept = useMemo(() => {
+    if (selectedDepartamento && selectedDepartamento.trim() && !nuevoRespDept.trim()) {
+      return selectedDepartamento.trim();
+    }
+    if (nuevoRespDept && nuevoRespDept.trim()) {
+      return nuevoRespDept.trim();
+    }
+    if (selectedDepartamento && selectedDepartamento.trim()) {
+      return selectedDepartamento.trim();
+    }
+    return departamentosDisponibles[0]?.nombre || "Enfermería";
+  }, [nuevoRespDept, selectedDepartamento, departamentosDisponibles]);
 
   // Responsables titulares del departamento seleccionado en el formulario "Nuevo"
   const titularesParaNuevoSubalterno = useMemo(
-    () => getResponsablesTitularesPorDepartamento(responsables, nuevoRespDept || selectedDepartamento),
-    [responsables, nuevoRespDept, selectedDepartamento]
+    () => getResponsablesTitularesPorDepartamento(responsables, effectiveNuevoRespDept),
+    [responsables, effectiveNuevoRespDept]
   );
+
+  // Responsables titulares del departamento seleccionado dentro de la ventana emergente de confirmación
+  const modalTitularesParaSubalterno = useMemo(
+    () => getResponsablesTitularesPorDepartamento(responsables, modalSelectedDept),
+    [responsables, modalSelectedDept]
+  );
+
+  useEffect(() => {
+    if (modalNuevoRespEsSubalterno) {
+      if (
+        !modalNuevoRespSuperiorId ||
+        !modalTitularesParaSubalterno.some((t) => t.id === modalNuevoRespSuperiorId)
+      ) {
+        setModalNuevoRespSuperiorId(modalTitularesParaSubalterno[0]?.id || "");
+      }
+    } else {
+      setModalNuevoRespSuperiorId("");
+    }
+  }, [modalNuevoRespEsSubalterno, modalTitularesParaSubalterno, modalNuevoRespSuperiorId]);
 
   useEffect(() => {
     if (nuevoRespEsSubalterno) {
@@ -990,23 +1064,32 @@ export default function ConsumosPanel({
   };
 
   // Crear nuevo responsable o subalterno rápidamente desde el botón "Nuevo" debajo del selector
-  const handleCreateNuevoResponsable = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCreateNuevoResponsable = async (e?: React.FormEvent | React.MouseEvent) => {
+    if (e && typeof e.preventDefault === "function") {
+      e.preventDefault();
+    }
     if (savingNuevoResp) return;
+
+    const cleanNombre = nuevoRespNombre.trim();
+    if (!cleanNombre) {
+      playSound("negative");
+      showToast("Escriba el nombre completo del responsable o subalterno.");
+      return;
+    }
 
     setSavingNuevoResp(true);
     try {
-      const targetDeptName = nuevoRespDept || selectedDepartamento;
+      const targetDeptName = effectiveNuevoRespDept;
       const deptObj = departamentosDisponibles.find(
-        (d) => normalizeTextToken(d.nombre) === normalizeTextToken(targetDeptName)
+        (d) => getCanonicalDepartamentoKey(d.nombre) === getCanonicalDepartamentoKey(targetDeptName)
       );
-      const superiorObj = titularesParaNuevoSubalterno.find(
-        (t) => t.id === nuevoRespSuperiorId
-      ) || titularesParaNuevoSubalterno[0];
+      const superiorObj =
+        titularesParaNuevoSubalterno.find((t) => t.id === nuevoRespSuperiorId) ||
+        titularesParaNuevoSubalterno[0];
 
       const res = await registrarNuevoResponsableRapido({
-        nombre: nuevoRespNombre,
-        departamentoNombre: targetDeptName,
+        nombre: cleanNombre,
+        departamentoNombre: deptObj?.nombre || targetDeptName,
         departamentoId: deptObj?.id,
         cargo: nuevoRespCargo,
         telefono: nuevoRespTelefono,
@@ -1024,14 +1107,14 @@ export default function ConsumosPanel({
         return;
       }
 
+      const canonicalDeptAssigned = res.responsable.departamentoNombre;
       setResponsables(res.listaActualizada);
-      if (
-        targetDeptName &&
-        normalizeTextToken(targetDeptName) !== normalizeTextToken(selectedDepartamento)
-      ) {
-        setSelectedDepartamento(targetDeptName);
-      }
+      setSelectedDepartamento(canonicalDeptAssigned);
       setSelectedResponsableId(res.responsable.id);
+      if (showSelectDeptModal) {
+        setModalSelectedDept(canonicalDeptAssigned);
+        setModalSelectedRespId(res.responsable.id);
+      }
       setNuevoRespNombre("");
       setNuevoRespCargo("");
       setNuevoRespTelefono("");
@@ -1040,8 +1123,122 @@ export default function ConsumosPanel({
       setShowNuevoResponsableModal(false);
       playSound("positive");
       showToast(
-        `${res.responsable.esSubalterno ? "Subalterno" : "Responsable"} "${res.responsable.nombre}" registrado y asociado a ${res.responsable.departamentoNombre}.`
+        `${res.responsable.esSubalterno ? "Subalterno" : "Responsable"} "${res.responsable.nombre}" registrado y asociado a ${canonicalDeptAssigned}.`
       );
+    } catch (err: any) {
+      playSound("negative");
+      showToast(err?.message || "Error al guardar el responsable.");
+    } finally {
+      setSavingNuevoResp(false);
+    }
+  };
+
+  // Crear departamento directamente desde dentro de la ventana emergente de confirmación
+  const handleCreateDeptInsideModal = async (rawDeptName: string) => {
+    const clean = rawDeptName.trim();
+    if (!clean || creatingCatalogInPlace) return;
+
+    setCreatingCatalogInPlace(true);
+    try {
+      const res = await crearDepartamentoSinDuplicados({
+        nombre: clean,
+        departamentosActuales: departamentosDisponibles,
+        sedeId: activeSedeId
+      });
+
+      setLocalCreatedDepts(res.listaActualizada);
+      if (res.departamento) {
+        setModalSelectedDept(res.departamento.nombre);
+        setSelectedDepartamento(res.departamento.nombre);
+        setModalDeptSearchQuery("");
+        setModalNewDeptNameInput("");
+        setShowModalCreateDeptForm(false);
+        const existingStaff = getPersonalPorDepartamento(responsables, res.departamento.nombre);
+        if (existingStaff.length === 0) {
+          setShowModalNuevoRespForm(true);
+        }
+        playSound("positive");
+        showToast(
+          res.yaExistia
+            ? `Departamento "${res.departamento.nombre}" seleccionado.`
+            : `Departamento "${res.departamento.nombre}" creado y seleccionado.`
+        );
+      } else {
+        playSound("negative");
+        showToast(res.error || "No se pudo crear el departamento.");
+      }
+    } finally {
+      setCreatingCatalogInPlace(false);
+    }
+  };
+
+  // Crear nuevo responsable o subalterno directamente desde dentro de la ventana emergente de confirmación
+  const handleCreateResponsableInsideModal = async (e?: React.FormEvent | React.MouseEvent) => {
+    if (e && typeof e.preventDefault === "function") {
+      e.preventDefault();
+    }
+    if (savingNuevoResp) return;
+
+    if (!modalSelectedDept.trim()) {
+      playSound("negative");
+      showToast("Primero seleccione o cree el departamento en el paso 1.");
+      return;
+    }
+
+    const cleanNombre = modalNuevoRespNombre.trim();
+    if (!cleanNombre) {
+      playSound("negative");
+      showToast("Escriba el nombre completo del responsable o subalterno.");
+      return;
+    }
+
+    setSavingNuevoResp(true);
+    try {
+      const deptObj = departamentosDisponibles.find(
+        (d) => getCanonicalDepartamentoKey(d.nombre) === getCanonicalDepartamentoKey(modalSelectedDept)
+      );
+      const superiorObj =
+        modalTitularesParaSubalterno.find((t) => t.id === modalNuevoRespSuperiorId) ||
+        modalTitularesParaSubalterno[0];
+
+      const res = await registrarNuevoResponsableRapido({
+        nombre: cleanNombre,
+        departamentoNombre: deptObj?.nombre || modalSelectedDept,
+        departamentoId: deptObj?.id,
+        cargo: modalNuevoRespCargo,
+        telefono: modalNuevoRespTelefono,
+        esSubalterno: modalNuevoRespEsSubalterno,
+        responsableSuperiorId: modalNuevoRespEsSubalterno ? superiorObj?.id : undefined,
+        responsableSuperiorNombre: modalNuevoRespEsSubalterno ? superiorObj?.nombre : undefined,
+        sedeId: activeSedeId,
+        creadoPor: `${currentUser.nombre} (${currentUser.usuario})`,
+        existingResponsables: responsables
+      });
+
+      if (!res.exito || !res.responsable) {
+        playSound("negative");
+        showToast(res.error || "No se pudo registrar el responsable.");
+        return;
+      }
+
+      setResponsables(res.listaActualizada);
+      setModalSelectedDept(res.responsable.departamentoNombre);
+      setModalSelectedRespId(res.responsable.id);
+      setSelectedDepartamento(res.responsable.departamentoNombre);
+      setSelectedResponsableId(res.responsable.id);
+      setModalNuevoRespNombre("");
+      setModalNuevoRespCargo("");
+      setModalNuevoRespTelefono("");
+      setModalNuevoRespEsSubalterno(false);
+      setModalNuevoRespSuperiorId("");
+      setShowModalNuevoRespForm(false);
+      playSound("positive");
+      showToast(
+        `${res.responsable.esSubalterno ? "Subalterno" : "Responsable"} "${res.responsable.nombre}" creado y seleccionado para ${res.responsable.departamentoNombre}.`
+      );
+    } catch (err: any) {
+      playSound("negative");
+      showToast(err?.message || "Error al guardar el responsable.");
     } finally {
       setSavingNuevoResp(false);
     }
@@ -1075,6 +1272,14 @@ export default function ConsumosPanel({
     setModalDeptSearchQuery("");
     setModalSelectedDept("");
     setModalSelectedRespId("");
+    setShowModalCreateDeptForm(false);
+    setModalNewDeptNameInput("");
+    setShowModalNuevoRespForm(false);
+    setModalNuevoRespNombre("");
+    setModalNuevoRespCargo("");
+    setModalNuevoRespTelefono("");
+    setModalNuevoRespEsSubalterno(false);
+    setModalNuevoRespSuperiorId("");
     setShowConfirmPreview(false);
     clearDraft(consumosDraftKey);
     if (typeof window !== "undefined" && window.localStorage) {
@@ -1093,12 +1298,34 @@ export default function ConsumosPanel({
       return;
     }
 
-    // Si el usuario agregó productos y presionó "Confirmar consumo" sin haber seleccionado un departamento,
-    // abrir la ventana emergente tipo UserForm para seleccionar el departamento sin perder los productos.
-    if (!selectedDepartamento.trim()) {
+    // Si falta el departamento O falta el responsable O el responsable no pertenece al departamento,
+    // abrir automáticamente la ventana emergente tipo UserForm para completar ambos datos sin salir del formulario.
+    const needsDept = !selectedDepartamento.trim();
+    const needsResp = !selectedResponsableObj || !relacionResponsableCheck.valido;
+
+    if (needsDept || needsResp) {
+      const initialModalDept = selectedDepartamento.trim();
+      const staffForInitialDept = initialModalDept
+        ? getPersonalPorDepartamento(responsables, initialModalDept)
+        : [];
+      const validExistingResp =
+        selectedResponsableObj &&
+        staffForInitialDept.some((r) => r.id === selectedResponsableObj.id)
+          ? selectedResponsableObj.id
+          : staffForInitialDept[0]?.id || "";
+
       setModalDeptSearchQuery("");
-      setModalSelectedDept("");
-      setModalSelectedRespId("");
+      setModalSelectedDept(initialModalDept);
+      setModalSelectedRespId(validExistingResp);
+      setShowModalCreateDeptForm(false);
+      setModalNewDeptNameInput("");
+      // Si ya había un departamento elegido pero no tenía ningún responsable registrado, abrir directamente el sub-formulario de creación de responsable
+      setShowModalNuevoRespForm(Boolean(initialModalDept && staffForInitialDept.length === 0));
+      setModalNuevoRespNombre("");
+      setModalNuevoRespCargo("");
+      setModalNuevoRespTelefono("");
+      setModalNuevoRespEsSubalterno(false);
+      setModalNuevoRespSuperiorId("");
       setShowSelectDeptModal(true);
       playSound("open");
       return;
@@ -1128,31 +1355,24 @@ export default function ConsumosPanel({
     playSound("open");
   };
 
-  // Confirmar selección de departamento desde la ventana emergente y continuar con el consumo
+  // Confirmar selección de departamento y responsable desde la ventana emergente y continuar con el consumo
   const handleConfirmDeptFromModalAndContinue = () => {
     if (!modalSelectedDept.trim()) {
       playSound("negative");
-      showToast("Seleccione un departamento de la lista para continuar.");
+      showToast("Seleccione o cree un departamento para continuar.");
       return;
     }
 
     const chosenResp =
-      modalActiveResponsables.find((r) => r.id === modalSelectedRespId) ||
-      modalActiveResponsables[0] ||
-      null;
-
-    setSelectedDepartamento(modalSelectedDept);
-    setSelectedResponsableId(chosenResp ? chosenResp.id : "");
-    setDeptSearchQuery("");
-    setIsDeptDropdownOpen(false);
-    setShowSelectDeptModal(false);
+      modalActiveResponsables.find((r) => r.id === modalSelectedRespId) || null;
 
     if (!chosenResp) {
-      setNuevoRespDept(modalSelectedDept);
-      setShowNuevoResponsableModal(true);
+      setShowModalNuevoRespForm(true);
       playSound("negative");
       showToast(
-        `Departamento "${modalSelectedDept}" seleccionado. Registre o seleccione un responsable receptor para continuar.`
+        modalActiveResponsables.length === 0
+          ? `El departamento "${modalSelectedDept}" no tiene responsable aún. Créelo aquí mismo para continuar.`
+          : "Seleccione un responsable de la lista para continuar con el consumo."
       );
       return;
     }
@@ -1177,6 +1397,11 @@ export default function ConsumosPanel({
       return;
     }
 
+    setSelectedDepartamento(modalSelectedDept);
+    setSelectedResponsableId(chosenResp.id);
+    setDeptSearchQuery("");
+    setIsDeptDropdownOpen(false);
+    setShowSelectDeptModal(false);
     setShowConfirmPreview(true);
     playSound("open");
   };
@@ -1780,36 +2005,87 @@ export default function ConsumosPanel({
 
               {/* Departamento Destinatario * con Buscador Inteligente (parcial, sin acentos, sin mayúsculas) y creación in-situ */}
               <div ref={deptDropdownRef} className="relative space-y-2">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="block text-[10px] font-black uppercase text-slate-500 tracking-wider">
                     Departamento Destinatario *
                   </label>
                   {selectedDepartamento ? (
-                    <span className="inline-flex items-center gap-1.5 text-[10px] font-extrabold text-teal-800 bg-teal-50 border border-teal-200 px-2.5 py-0.5 rounded-full truncate max-w-[220px]">
-                      <CheckCircle2 className="w-3 h-3 text-teal-600 shrink-0" />
-                      <span className="truncate">{selectedDepartamento}</span>
+                    <div className="inline-flex items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1.5 text-[10px] font-extrabold text-teal-800 bg-teal-50 border border-teal-200 px-2.5 py-0.5 rounded-full truncate max-w-[210px]">
+                        <CheckCircle2 className="w-3 h-3 text-teal-600 shrink-0" />
+                        <span className="truncate">{selectedDepartamento}</span>
+                        {canChooseAnyDepartment && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedDepartamento("");
+                              setSelectedResponsableId("");
+                              setDeptSearchQuery("");
+                              setEditingDeptInline(false);
+                              playSound("click");
+                            }}
+                            className="ml-0.5 text-teal-600 hover:text-rose-600 transition cursor-pointer"
+                            title="Quitar departamento seleccionado"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </span>
                       {canChooseAnyDepartment && (
                         <button
                           type="button"
                           onClick={() => {
-                            setSelectedDepartamento("");
-                            setSelectedResponsableId("");
-                            setDeptSearchQuery("");
-                            playSound("click");
+                            setEditDeptInlineName(selectedDepartamento);
+                            setEditingDeptInline((prev) => !prev);
+                            playSound("open");
                           }}
-                          className="ml-0.5 text-teal-600 hover:text-rose-600 transition cursor-pointer"
-                          title="Quitar departamento seleccionado"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 hover:bg-teal-100 text-slate-600 hover:text-teal-900 border border-slate-200 text-[10px] font-extrabold transition cursor-pointer"
+                          title="Editar nombre del departamento seleccionado"
                         >
-                          <X className="w-3 h-3" />
+                          <Edit2 className="w-2.5 h-2.5" />
+                          <span>Editar</span>
                         </button>
                       )}
-                    </span>
+                    </div>
                   ) : (
                     <span className="text-[10px] font-extrabold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
                       Sin departamento seleccionado
                     </span>
                   )}
                 </div>
+
+                {/* Edición rápida en línea del nombre del departamento seleccionado (actualiza también sus responsables asociados) */}
+                {editingDeptInline && selectedDepartamento && (
+                  <div className="p-2.5 bg-slate-50 border border-teal-200 rounded-2xl space-y-2">
+                    <div className="flex items-center justify-between text-[10px] font-black uppercase text-teal-900">
+                      <span>Editar nombre del departamento «{selectedDepartamento}»</span>
+                      <button
+                        type="button"
+                        onClick={() => setEditingDeptInline(false)}
+                        className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={editDeptInlineName}
+                        onChange={(e) => setEditDeptInlineName(e.target.value)}
+                        placeholder="Nuevo nombre del departamento..."
+                        className="flex-1 bg-white rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-teal-400"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingEditDeptInline || !editDeptInlineName.trim()}
+                        onClick={handleSaveEditDeptInline}
+                        className="px-3.5 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-extrabold cursor-pointer shrink-0"
+                      >
+                        {savingEditDeptInline ? "Guardando..." : "Guardar Nombre"}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="relative">
                   <Search className="w-4 h-4 text-teal-600 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -2001,20 +2277,22 @@ export default function ConsumosPanel({
                   <label className="block text-[10px] font-black uppercase text-slate-500 tracking-wider">
                     Responsable / Subalterno Receptor *
                   </label>
-                  {selectedDepartamento && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setNuevoRespDept(selectedDepartamento);
-                        setShowNuevoResponsableModal((prev) => !prev);
-                        playSound("open");
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-[11px] font-extrabold transition cursor-pointer"
-                    >
-                      <UserPlus className="w-3.5 h-3.5 text-teal-600" />
-                      <span>Nuevo</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const fallbackDept =
+                        selectedDepartamento ||
+                        departamentosDisponibles[0]?.nombre ||
+                        "Administración";
+                      setNuevoRespDept(fallbackDept);
+                      setShowNuevoResponsableModal((prev) => !prev);
+                      playSound("open");
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-[11px] font-extrabold transition cursor-pointer"
+                  >
+                    <UserPlus className="w-3.5 h-3.5 text-teal-600" />
+                    <span>{showNuevoResponsableModal ? "Cerrar" : "+ Nuevo Responsable"}</span>
+                  </button>
                 </div>
 
                 {!selectedDepartamento ? (
@@ -2025,7 +2303,7 @@ export default function ConsumosPanel({
                         Departamento pendiente de selección
                       </p>
                       <p className="text-[11px] leading-relaxed">
-                        Seleccione un departamento arriba para ver sus responsables y subalternos, o agregue los productos primero y el sistema le solicitará el departamento al confirmar.
+                        Seleccione un departamento arriba para ver sus responsables y subalternos, use <strong>«+ Nuevo Responsable»</strong> para crear uno, o agregue los productos primero y el sistema le solicitará el departamento y responsable al confirmar.
                       </p>
                     </div>
                   </div>
@@ -2041,7 +2319,7 @@ export default function ConsumosPanel({
                     >
                       {activeResponsables.length === 0 ? (
                         <option value="">
-                          -- Sin responsable ni subalternos en {selectedDepartamento} (Use «Nuevo») --
+                          -- Sin responsable ni subalternos en {selectedDepartamento} (Use «+ Nuevo Responsable») --
                         </option>
                       ) : (
                         activeResponsables.map((resp) => {
@@ -2125,9 +2403,12 @@ export default function ConsumosPanel({
                   </>
                 )}
 
-                {/* Formulario rápido in-place cuando se pulsa el botón "Nuevo" */}
+                {/* Formulario rápido in-place cuando se pulsa el botón "+ Nuevo Responsable" */}
                 {showNuevoResponsableModal && (
-                  <div className="bg-teal-50/70 border border-teal-200 rounded-2xl p-3.5 space-y-3 mt-2">
+                  <form
+                    onSubmit={handleCreateNuevoResponsable}
+                    className="bg-teal-50/70 border border-teal-200 rounded-2xl p-3.5 space-y-3 mt-2"
+                  >
                     <div className="flex items-center justify-between">
                       <span className="text-[11px] font-black uppercase tracking-wider text-teal-900 flex items-center gap-1.5">
                         <UserPlus className="w-3.5 h-3.5 text-teal-700" />
@@ -2161,7 +2442,7 @@ export default function ConsumosPanel({
                           Departamento Asociado *
                         </label>
                         <select
-                          value={nuevoRespDept}
+                          value={effectiveNuevoRespDept}
                           onChange={(e) => setNuevoRespDept(e.target.value)}
                           className="w-full min-h-[40px] bg-white rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-teal-400"
                         >
@@ -2190,6 +2471,19 @@ export default function ConsumosPanel({
                         />
                       </div>
 
+                      <div className="sm:col-span-2">
+                        <label className="block text-[10px] font-black uppercase text-slate-600 mb-1">
+                          Teléfono / Extensión (Opcional)
+                        </label>
+                        <input
+                          type="text"
+                          value={nuevoRespTelefono}
+                          onChange={(e) => setNuevoRespTelefono(e.target.value)}
+                          placeholder="Ej: Ext. 204 / 809-555-0100"
+                          className="w-full min-h-[38px] bg-white rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-teal-400"
+                        />
+                      </div>
+
                       {/* Checkbox "Es subalterno" */}
                       <div className="sm:col-span-2 bg-white border border-teal-200/80 rounded-xl p-2.5 space-y-2">
                         <label className="inline-flex items-center gap-2.5 cursor-pointer select-none">
@@ -2214,7 +2508,7 @@ export default function ConsumosPanel({
                         {nuevoRespEsSubalterno && (
                           <div className="pt-1.5 border-t border-slate-100">
                             <label className="block text-[10px] font-black uppercase text-slate-600 mb-1">
-                              Responsable Titular de {nuevoRespDept || selectedDepartamento}
+                              Responsable Titular de {effectiveNuevoRespDept}
                             </label>
                             {titularesParaNuevoSubalterno.length > 0 ? (
                               <select
@@ -2231,7 +2525,7 @@ export default function ConsumosPanel({
                             ) : (
                               <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
                                 Este departamento aún no tiene un responsable titular registrado. Se asociará automáticamente al departamento{" "}
-                                <strong>{nuevoRespDept || selectedDepartamento}</strong> y a su responsable cuando se asigne.
+                                <strong>{effectiveNuevoRespDept}</strong> y a su responsable cuando se asigne.
                               </p>
                             )}
                           </div>
@@ -2248,24 +2542,36 @@ export default function ConsumosPanel({
                         Cancelar
                       </button>
                       <button
-                        type="button"
-                        onClick={handleCreateNuevoResponsable}
-                        disabled={savingNuevoResp || !nuevoRespNombre.trim()}
-                        className="px-4 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-extrabold cursor-pointer"
+                        type="submit"
+                        disabled={savingNuevoResp}
+                        className="px-4 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-extrabold cursor-pointer shadow-xs transition"
                       >
                         {savingNuevoResp ? "Guardando..." : "Guardar y Seleccionar"}
                       </button>
                     </div>
-                  </div>
+                  </form>
                 )}
 
                 {/* Alerta cuando un departamento seleccionado aún no tiene responsable ni subalternos */}
-                {Boolean(selectedDepartamento) && activeResponsables.length === 0 && (
-                  <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                    <p className="font-semibold leading-relaxed">
-                      El departamento <strong>{selectedDepartamento}</strong> aún no tiene un responsable o subalterno asignado. Pulse el botón <strong>«Nuevo»</strong> para registrarlo.
-                    </p>
+                {Boolean(selectedDepartamento) && activeResponsables.length === 0 && !showNuevoResponsableModal && (
+                  <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <p className="font-semibold leading-relaxed">
+                        El departamento <strong>{selectedDepartamento}</strong> aún no tiene un responsable o subalterno asignado.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNuevoRespDept(selectedDepartamento);
+                        setShowNuevoResponsableModal(true);
+                        playSound("open");
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-extrabold shrink-0 cursor-pointer"
+                    >
+                      + Crear Responsable
+                    </button>
                   </div>
                 )}
               </div>
@@ -3885,24 +4191,24 @@ export default function ConsumosPanel({
       )}
 
       {/* =====================================================================
-          MODAL 0: VENTANA EMERGENTE TIPO USERFORM PARA SELECCIONAR DEPARTAMENTO
-          (Se muestra si el usuario presiona "Confirmar consumo" sin haber elegido departamento)
+          MODAL 0: VENTANA EMERGENTE TIPO USERFORM PARA ASIGNAR DEPARTAMENTO Y RESPONSABLE
+          (Se muestra automáticamente si el usuario presiona "Confirmar consumo" y falta el departamento o el responsable)
          ===================================================================== */}
       {showSelectDeptModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white rounded-3xl max-w-xl w-full p-5 sm:p-6 border border-slate-200 shadow-2xl space-y-5 max-h-[92vh] overflow-y-auto anim-pop-in">
+          <div className="bg-white rounded-3xl max-w-2xl w-full p-5 sm:p-6 border border-slate-200 shadow-2xl space-y-5 max-h-[92vh] overflow-y-auto anim-pop-in">
             {/* Encabezado de la ventana emergente */}
             <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3.5">
               <div className="space-y-1">
                 <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-black uppercase tracking-wider">
                   <Building2 className="w-3.5 h-3.5 text-amber-600" />
-                  <span>Paso Requerido antes de Confirmar</span>
+                  <span>Asignación Obligatoria antes de Confirmar</span>
                 </div>
                 <h3 className="text-base sm:text-lg font-black text-slate-900">
-                  Debe seleccionar un departamento destinatario
+                  Seleccione el Departamento y el Responsable del Consumo
                 </h3>
                 <p className="text-xs text-slate-500 font-medium leading-relaxed">
-                  Sus <strong className="text-teal-800">{draftItems.length} producto(s)</strong> agregados se encuentran conservados. Seleccione el departamento y verifique su responsable o subalterno para continuar.
+                  Sus <strong className="text-teal-800">{draftItems.length} producto(s)</strong> agregados se encuentran conservados. Puede seleccionar o crear tanto el departamento como el responsable sin salir de esta ventana.
                 </p>
               </div>
               <button
@@ -3915,11 +4221,58 @@ export default function ConsumosPanel({
               </button>
             </div>
 
-            {/* Buscador inteligente de departamentos (coincidencias parciales, sin acentos ni mayúsculas) */}
-            <div className="space-y-2">
-              <label className="block text-[10px] font-black uppercase text-slate-500 tracking-wider">
-                1. Buscar y Seleccionar Departamento *
-              </label>
+            {/* PASO 1: Buscador y Creador de Departamento */}
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-[10px] font-black uppercase text-slate-500 tracking-wider">
+                  1. Departamento Destinatario *
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowModalCreateDeptForm((prev) => !prev);
+                    playSound("open");
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-[11px] font-extrabold transition cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5 text-teal-600" />
+                  <span>{showModalCreateDeptForm ? "Cerrar" : "+ Crear Departamento Nuevo"}</span>
+                </button>
+              </div>
+
+              {/* Formulario rápido para crear departamento dentro del UserForm */}
+              {showModalCreateDeptForm && (
+                <div className="p-3 bg-teal-50/70 border border-teal-200 rounded-2xl space-y-2">
+                  <div className="flex items-center justify-between text-[10px] font-black uppercase text-teal-900">
+                    <span>Registrar nuevo departamento institucional</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowModalCreateDeptForm(false)}
+                      className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={modalNewDeptNameInput}
+                      onChange={(e) => setModalNewDeptNameInput(e.target.value)}
+                      placeholder="Nombre del nuevo departamento (ej: Unidad de Diálisis)..."
+                      className="flex-1 bg-white rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-teal-400"
+                    />
+                    <button
+                      type="button"
+                      disabled={creatingCatalogInPlace || !modalNewDeptNameInput.trim()}
+                      onClick={() => handleCreateDeptInsideModal(modalNewDeptNameInput)}
+                      className="px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-extrabold cursor-pointer shrink-0"
+                    >
+                      {creatingCatalogInPlace ? "Creando..." : "Guardar y Seleccionar Dpto."}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="relative">
                 <Search className="w-4 h-4 text-teal-600 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
@@ -3927,7 +4280,7 @@ export default function ConsumosPanel({
                   autoFocus
                   value={modalDeptSearchQuery}
                   onChange={(e) => setModalDeptSearchQuery(e.target.value)}
-                  placeholder="Escriba algunas letras del departamento (ej: Administracion, Enf, Lab)..."
+                  placeholder="Escriba algunas letras para buscar o crear departamento (ej: Administracion, Enf, Lab)..."
                   className="w-full bg-slate-50 rounded-xl border border-slate-200 pl-10 pr-9 py-2.5 text-xs font-extrabold text-slate-800 outline-none focus:bg-white focus:ring-2 focus:ring-teal-400"
                 />
                 {modalDeptSearchQuery && (
@@ -3949,7 +4302,7 @@ export default function ConsumosPanel({
                   </span>
                   <span className="text-teal-700">Coincidencia parcial y sin acentos</span>
                 </div>
-                <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 bg-white">
+                <div className="max-h-44 overflow-y-auto divide-y divide-slate-100 bg-white">
                   {filteredDepartamentosForModal.map((dept) => {
                     const isSelected =
                       Boolean(modalSelectedDept) &&
@@ -4012,104 +4365,268 @@ export default function ConsumosPanel({
                     <button
                       type="button"
                       disabled={creatingCatalogInPlace}
-                      onClick={async () => {
-                        const newDeptName = formatDepartamentoNombre(modalDeptSearchQuery.trim());
-                        await handleCreateCatalogOrDeptInPlace(newDeptName, {
-                          createDeptAndSelect: true,
-                          addCatalogToSearch: false
-                        });
-                        setModalSelectedDept(newDeptName);
-                        setModalDeptSearchQuery("");
-                      }}
+                      onClick={() => handleCreateDeptInsideModal(modalDeptSearchQuery.trim())}
                       className="w-full py-2 px-3 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 transition cursor-pointer"
                     >
                       <Plus className="w-4 h-4 shrink-0" />
-                      <span>Crear Departamento "{modalDeptSearchQuery.trim()}"</span>
+                      <span>
+                        {creatingCatalogInPlace
+                          ? "Creando..."
+                          : `Crear Departamento "${modalDeptSearchQuery.trim()}"`}
+                      </span>
                     </button>
                   </div>
                 )}
               </div>
             </div>
 
-            {/* Sección de Responsables y Subalternos debajo del departamento seleccionado */}
-            <div className="space-y-2.5 pt-1">
-              <div className="flex items-center justify-between gap-2">
-                <label className="block text-[10px] font-black uppercase text-slate-500 tracking-wider">
-                  2. Responsables y Subalternos del Departamento Seleccionado
-                </label>
+            {/* PASO 2: Selección y Creación de Responsable / Subalterno debajo del departamento seleccionado */}
+            <div className="space-y-2.5 pt-2 border-t border-slate-100">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <label className="block text-[10px] font-black uppercase text-slate-500 tracking-wider">
+                    2. Responsable o Subalterno del Departamento *
+                  </label>
+                  {modalSelectedDept && (
+                    <span className="text-[10px] font-extrabold text-teal-800 bg-teal-50 border border-teal-200 px-2.5 py-0.5 rounded-full">
+                      {modalSelectedDept}
+                    </span>
+                  )}
+                </div>
+
                 {modalSelectedDept && (
-                  <span className="text-[10px] font-extrabold text-teal-800 bg-teal-50 border border-teal-200 px-2.5 py-0.5 rounded-full">
-                    {modalSelectedDept}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowModalNuevoRespForm((prev) => !prev);
+                      playSound("open");
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-[11px] font-extrabold transition cursor-pointer"
+                  >
+                    <UserPlus className="w-3.5 h-3.5 text-teal-600" />
+                    <span>
+                      {showModalNuevoRespForm ? "Ocultar formulario" : "+ Crear Responsable Nuevo"}
+                    </span>
+                  </button>
                 )}
               </div>
 
               {!modalSelectedDept ? (
                 <div className="bg-slate-50 border border-dashed border-slate-300 rounded-2xl p-4 text-center text-xs text-slate-500 font-semibold">
-                  Seleccione un departamento de la lista superior para visualizar sus responsables y subalternos.
-                </div>
-              ) : modalActiveResponsables.length === 0 ? (
-                <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3.5 text-xs text-amber-900 space-y-2">
-                  <div className="flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                    <p className="font-semibold leading-relaxed">
-                      El departamento <strong>{modalSelectedDept}</strong> aún no tiene responsables ni subalternos registrados. Al continuar, se abrirá el formulario rápido para asignar su responsable sin perder sus productos.
-                    </p>
-                  </div>
+                  Seleccione o cree primero un departamento en el Paso 1 para visualizar o registrar su responsable.
                 </div>
               ) : (
-                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3 space-y-2">
-                  <div className="grid grid-cols-1 gap-2 max-h-44 overflow-y-auto">
-                    {modalActiveResponsables.map((resp) => {
-                      const isRespSelected = resp.id === modalSelectedRespId;
-                      const titularDept = modalActiveResponsables.find((r) => !r.esSubalterno);
-                      const supNombre =
-                        resp.responsableSuperiorNombre || titularDept?.nombre || "";
-                      return (
-                        <button
-                          key={resp.id}
-                          type="button"
-                          onClick={() => {
-                            setModalSelectedRespId(resp.id);
-                            playSound("click");
-                          }}
-                          className={`w-full px-3.5 py-2.5 rounded-xl border text-left flex items-center justify-between gap-3 transition cursor-pointer ${
-                            isRespSelected
-                              ? "bg-teal-600 text-white border-teal-600 shadow-2xs"
-                              : "bg-white hover:bg-teal-50/60 text-slate-800 border-slate-200"
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <span className="text-xs font-extrabold block truncate">
-                              {resp.nombre}
-                            </span>
-                            <span
-                              className={`text-[10px] font-semibold block truncate ${
-                                isRespSelected ? "text-teal-100" : "text-slate-500"
+                <>
+                  {/* Lista de responsables existentes para el departamento seleccionado */}
+                  {modalActiveResponsables.length > 0 ? (
+                    <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3 space-y-2">
+                      <div className="flex items-center justify-between text-[10px] font-black uppercase text-slate-500">
+                        <span>
+                          Responsables disponibles en {modalSelectedDept} ({modalActiveResponsables.length})
+                        </span>
+                        <span className="text-teal-700">Toque para seleccionar</span>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 max-h-40 overflow-y-auto">
+                        {modalActiveResponsables.map((resp) => {
+                          const isRespSelected = resp.id === modalSelectedRespId;
+                          const titularDept = modalActiveResponsables.find((r) => !r.esSubalterno);
+                          const supNombre =
+                            resp.responsableSuperiorNombre || titularDept?.nombre || "";
+                          return (
+                            <button
+                              key={resp.id}
+                              type="button"
+                              onClick={() => {
+                                setModalSelectedRespId(resp.id);
+                                playSound("click");
+                              }}
+                              className={`w-full px-3.5 py-2.5 rounded-xl border text-left flex items-center justify-between gap-3 transition cursor-pointer ${
+                                isRespSelected
+                                  ? "bg-teal-600 text-white border-teal-600 shadow-2xs"
+                                  : "bg-white hover:bg-teal-50/60 text-slate-800 border-slate-200"
                               }`}
                             >
-                              {resp.cargo ||
-                                (resp.esSubalterno
-                                  ? `Subalterno${supNombre ? ` • Responsable Titular: ${supNombre}` : ""}`
-                                  : "Responsable Titular del Departamento")}
-                            </span>
-                          </div>
-                          <span
-                            className={`px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase shrink-0 ${
-                              isRespSelected
-                                ? "bg-white/20 text-white"
-                                : resp.esSubalterno
-                                ? "bg-indigo-50 text-indigo-800 border border-indigo-200"
-                                : "bg-teal-50 text-teal-800 border border-teal-200"
-                            }`}
-                          >
-                            {resp.esSubalterno ? "Subalterno" : "Responsable Titular"}
-                          </span>
+                              <div className="min-w-0">
+                                <span className="text-xs font-extrabold block truncate">
+                                  {resp.nombre}
+                                </span>
+                                <span
+                                  className={`text-[10px] font-semibold block truncate ${
+                                    isRespSelected ? "text-teal-100" : "text-slate-500"
+                                  }`}
+                                >
+                                  {resp.cargo ||
+                                    (resp.esSubalterno
+                                      ? `Subalterno${supNombre ? ` • Responsable Titular: ${supNombre}` : ""}`
+                                      : "Responsable Titular del Departamento")}
+                                </span>
+                              </div>
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase shrink-0 ${
+                                  isRespSelected
+                                    ? "bg-white/20 text-white"
+                                    : resp.esSubalterno
+                                    ? "bg-indigo-50 text-indigo-800 border border-indigo-200"
+                                    : "bg-teal-50 text-teal-800 border border-teal-200"
+                                }`}
+                              >
+                                {resp.esSubalterno ? "Subalterno" : "Responsable Titular"}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    !showModalNuevoRespForm && (
+                      <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3.5 text-xs text-amber-900 flex items-center justify-between gap-3">
+                        <div className="flex items-start gap-2">
+                          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <p className="font-semibold leading-relaxed">
+                            El departamento <strong>{modalSelectedDept}</strong> aún no tiene responsables registrados.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowModalNuevoRespForm(true)}
+                          className="px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-extrabold shrink-0 cursor-pointer"
+                        >
+                          + Crear Responsable Ahora
                         </button>
-                      );
-                    })}
-                  </div>
-                </div>
+                      </div>
+                    )
+                  )}
+
+                  {/* Formulario en línea dentro del UserForm para crear un responsable nuevo sin salir de la ventana */}
+                  {showModalNuevoRespForm && (
+                    <form
+                      onSubmit={handleCreateResponsableInsideModal}
+                      className="bg-teal-50/80 border border-teal-200 rounded-2xl p-3.5 space-y-3"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-black uppercase tracking-wider text-teal-900 flex items-center gap-1.5">
+                          <UserPlus className="w-3.5 h-3.5 text-teal-700" />
+                          Registrar Nuevo Responsable en «{modalSelectedDept}»
+                        </span>
+                        {modalActiveResponsables.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowModalNuevoRespForm(false)}
+                            className="text-slate-400 hover:text-slate-700 p-1 cursor-pointer"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className="sm:col-span-2">
+                          <label className="block text-[10px] font-black uppercase text-slate-600 mb-1">
+                            Nombre Completo del Responsable / Subalterno *
+                          </label>
+                          <input
+                            type="text"
+                            value={modalNuevoRespNombre}
+                            onChange={(e) => setModalNuevoRespNombre(e.target.value)}
+                            placeholder="Ej: Lic. Iris Aybar / Dra. Yakaira García"
+                            className="w-full min-h-[38px] bg-white rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-teal-400"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-black uppercase text-slate-600 mb-1">
+                            Cargo / Función (Opcional)
+                          </label>
+                          <input
+                            type="text"
+                            value={modalNuevoRespCargo}
+                            onChange={(e) => setModalNuevoRespCargo(e.target.value)}
+                            placeholder={
+                              modalNuevoRespEsSubalterno
+                                ? "Ej: Auxiliar / Subalterno"
+                                : "Ej: Encargado(a) / Coordinador(a)"
+                            }
+                            className="w-full min-h-[38px] bg-white rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-teal-400"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-black uppercase text-slate-600 mb-1">
+                            Teléfono / Extensión (Opcional)
+                          </label>
+                          <input
+                            type="text"
+                            value={modalNuevoRespTelefono}
+                            onChange={(e) => setModalNuevoRespTelefono(e.target.value)}
+                            placeholder="Ej: Ext. 204"
+                            className="w-full min-h-[38px] bg-white rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-teal-400"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-2 bg-white border border-teal-200/80 rounded-xl p-2.5 space-y-2">
+                          <label className="inline-flex items-center gap-2.5 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={modalNuevoRespEsSubalterno}
+                              onChange={(e) => setModalNuevoRespEsSubalterno(e.target.checked)}
+                              className="w-4 h-4 rounded border-slate-300 text-teal-700 focus:ring-teal-500 cursor-pointer"
+                            />
+                            <div>
+                              <span className="text-xs font-black text-slate-800 block">
+                                Registrar como Subalterno
+                              </span>
+                              <span className="text-[10px] text-slate-500 font-medium block">
+                                {modalNuevoRespEsSubalterno
+                                  ? "Se asociará bajo la responsabilidad del titular del departamento."
+                                  : "Sin marcar: se registrará como Responsable Titular del departamento."}
+                              </span>
+                            </div>
+                          </label>
+
+                          {modalNuevoRespEsSubalterno && modalTitularesParaSubalterno.length > 0 && (
+                            <div className="pt-1.5 border-t border-slate-100">
+                              <label className="block text-[10px] font-black uppercase text-slate-600 mb-1">
+                                Responsable Titular Superior en {modalSelectedDept}
+                              </label>
+                              <select
+                                value={modalNuevoRespSuperiorId}
+                                onChange={(e) => setModalNuevoRespSuperiorId(e.target.value)}
+                                className="w-full min-h-[36px] bg-slate-50 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-bold text-teal-900 outline-none"
+                              >
+                                {modalTitularesParaSubalterno.map((tit) => (
+                                  <option key={tit.id} value={tit.id}>
+                                    {tit.nombre}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end gap-2">
+                        {modalActiveResponsables.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowModalNuevoRespForm(false)}
+                            className="px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                          >
+                            Cancelar
+                          </button>
+                        )}
+                        <button
+                          type="submit"
+                          disabled={savingNuevoResp}
+                          className="px-4 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-extrabold cursor-pointer shadow-xs"
+                        >
+                          {savingNuevoResp
+                            ? "Guardando..."
+                            : "Guardar Responsable y Seleccionar"}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </>
               )}
             </div>
 
@@ -4124,12 +4641,12 @@ export default function ConsumosPanel({
               </button>
               <button
                 type="button"
-                disabled={!modalSelectedDept.trim()}
+                disabled={!modalSelectedDept.trim() || !modalSelectedRespId}
                 onClick={handleConfirmDeptFromModalAndContinue}
                 className="w-full sm:w-auto min-h-[42px] px-5 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 disabled:text-slate-500 text-white text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer shadow-md transition"
               >
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>Seleccionar departamento y continuar</span>
+                <span>Confirmar asignación y continuar</span>
               </button>
             </div>
           </div>

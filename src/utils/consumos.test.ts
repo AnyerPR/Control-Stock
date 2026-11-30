@@ -9,11 +9,15 @@ import {
   getResponsablesTitularesPorDepartamento,
   registrarNuevoResponsableRapido,
   validarRelacionResponsableDepartamento,
+  validateConsumoOperation,
   procesarConsumoEnMemoria,
   calcularResumenPorDepartamento,
   agregarNotaCorreccionConsumo,
   mergeResponsablesLists,
-  buscarDepartamentosInteligente
+  buscarDepartamentosInteligente,
+  crearDepartamentoSinDuplicados,
+  renombrarDepartamentoYAsociaciones,
+  withFirestoreTimeout
 } from "./consumosUtils";
 import { Producto, RegistroConsumo } from "../types";
 
@@ -835,3 +839,177 @@ test("13. Unificación de variantes y plurales del usuario Ivelyn (cero duplicad
     "Micaela"
   );
 });
+
+test("14. Creación, edición y renombrado de departamentos manteniendo la relación intacta con sus responsables y subalternos", async () => {
+  const deptsIniciales = mergeDepartamentosSinDuplicados([]);
+  const respIniciales = getDefaultResponsables("sede-central");
+
+  // 1. Crear un departamento nuevo ("Unidad de Hemodiálisis")
+  const nuevoDeptRes = await crearDepartamentoSinDuplicados({
+    nombre: "Unidad de Hemodiálisis",
+    existingDepartamentos: deptsIniciales,
+    sedeId: "sede-central"
+  });
+
+  assert.equal(nuevoDeptRes.exito, true);
+  assert.equal(nuevoDeptRes.yaExistia, false);
+  assert.ok(nuevoDeptRes.departamento);
+  assert.equal(nuevoDeptRes.departamento.nombre, "Unidad de Hemodiálisis");
+
+  // 2. Intentar crear el mismo departamento (en minúsculas o sin acento) no debe duplicarlo
+  const dupDeptRes = await crearDepartamentoSinDuplicados({
+    nombre: "unidad de hemodialisis",
+    existingDepartamentos: nuevoDeptRes.listaActualizada,
+    sedeId: "sede-central"
+  });
+  assert.equal(dupDeptRes.exito, true);
+  assert.equal(dupDeptRes.yaExistia, true);
+  assert.equal(
+    dupDeptRes.listaActualizada.filter((d) =>
+      d.nombre.toLowerCase().includes("hemodi")
+    ).length,
+    1,
+    "No debe crear un segundo departamento duplicado"
+  );
+
+  // 3. Registrar un responsable titular y un subalterno para el nuevo departamento
+  const respTitular = await registrarNuevoResponsableRapido({
+    nombre: "Dra. Valeria Núñez",
+    departamentoNombre: nuevoDeptRes.departamento.nombre,
+    cargo: "Encargada de Hemodiálisis",
+    esSubalterno: false,
+    sedeId: "sede-central",
+    existingResponsables: respIniciales
+  });
+  assert.equal(respTitular.exito, true);
+
+  const respSub = await registrarNuevoResponsableRapido({
+    nombre: "Enf. Marcos Peña",
+    departamentoNombre: nuevoDeptRes.departamento.nombre,
+    cargo: "Enfermero Clínico",
+    esSubalterno: true,
+    sedeId: "sede-central",
+    existingResponsables: respTitular.listaActualizada
+  });
+  assert.equal(respSub.exito, true);
+  assert.equal(respSub.responsable?.responsableSuperiorNombre, "Dra. Valeria Núñez");
+
+  // 4. Editar / renombrar el departamento ("Unidad de Hemodiálisis" -> "Nefrología y Hemodiálisis")
+  const renameRes = await renombrarDepartamentoYAsociaciones({
+    departamentoActualNombreOrId: "Unidad de Hemodiálisis",
+    nuevoNombre: "Nefrología y Hemodiálisis",
+    existingDepartamentos: nuevoDeptRes.listaActualizada,
+    existingResponsables: respSub.listaActualizada,
+    sedeId: "sede-central"
+  });
+
+  assert.equal(renameRes.exito, true);
+  assert.equal(renameRes.departamento?.nombre, "Nefrología y Hemodiálisis");
+
+  // Verificar que tanto el responsable titular como su subalterno quedaron asociados al nuevo nombre del departamento
+  const personalRenombrado = getPersonalPorDepartamento(
+    renameRes.listaResponsables,
+    "Nefrología y Hemodiálisis"
+  );
+  assert.equal(personalRenombrado.length, 2, "Debe conservar sus 2 integrantes tras renombrar el departamento");
+  assert.equal(personalRenombrado[0].nombre, "Dra. Valeria Núñez");
+  assert.equal(personalRenombrado[1].nombre, "Enf. Marcos Peña");
+});
+
+test("15. Flujo completo de validación y ventana emergente (UserForm) al confirmar un consumo sin departamento o sin responsable", async () => {
+  const inventory = createMockInventory();
+  const tipos = getDefaultTiposConsumo("sede-central");
+  const tipoInterno = tipos.find((t) => t.categoria === "Interno")!;
+  const itemsParaConsumir = [
+    {
+      id: "uf-1",
+      productoCodigo: "MED-001",
+      productoNombre: "Paracetamol 500mg Tabletas",
+      catalogId: "meds",
+      loteId: "lote-1a",
+      numeroLote: "L2026-A",
+      fechaVencimiento: "2027-06-30",
+      stockDisponibleAlMomento: 100,
+      stockFisicoAlMomento: 100,
+      cantidadEntregada: 12
+    }
+  ];
+
+  // Escenario A: Intentar confirmar consumo con Departamento y Responsable vacíos -> Bloqueado
+  const checkAmbosVacios = validateConsumoOperation({
+    sedeId: "sede-central",
+    departamentoNombre: "",
+    responsable: null,
+    tipoConsumo: tipoInterno,
+    items: itemsParaConsumir,
+    productosInventario: inventory
+  });
+  assert.equal(checkAmbosVacios.valido, false, "No debe permitir confirmar consumo sin departamento ni responsable");
+
+  // Escenario B: Intentar confirmar consumo con Departamento seleccionado pero SIN responsable -> Bloqueado
+  const checkSinResponsable = validateConsumoOperation({
+    sedeId: "sede-central",
+    departamentoNombre: "Odontologia",
+    responsable: null,
+    tipoConsumo: tipoInterno,
+    items: itemsParaConsumir,
+    productosInventario: inventory
+  });
+  assert.equal(checkSinResponsable.valido, false, "No debe permitir confirmar consumo sin responsable asignado");
+
+  // Escenario C: Desde el UserForm emergente se crea un departamento nuevo y un responsable nuevo in-situ
+  const deptCreadoEnModal = await crearDepartamentoSinDuplicados({
+    nombre: "Cardiología Clínica",
+    existingDepartamentos: mergeDepartamentosSinDuplicados([]),
+    sedeId: "sede-central"
+  });
+  assert.equal(deptCreadoEnModal.exito, true);
+
+  const respCreadoEnModal = await registrarNuevoResponsableRapido({
+    nombre: "Dr. Héctor Almánzar",
+    departamentoNombre: deptCreadoEnModal.departamento!.nombre,
+    cargo: "Jefe de Cardiología",
+    esSubalterno: false,
+    sedeId: "sede-central",
+    existingResponsables: getDefaultResponsables("sede-central")
+  });
+  assert.equal(respCreadoEnModal.exito, true);
+
+  // Escenario D: Una vez seleccionados y validados ambos datos desde el UserForm, el consumo se confirma conservando los productos
+  const consumoConfirmado = procesarConsumoEnMemoria({
+    sedeId: "sede-central",
+    sedeNombre: "Hospital Central",
+    departamentoId: deptCreadoEnModal.departamento!.id,
+    departamentoNombre: deptCreadoEnModal.departamento!.nombre,
+    responsable: respCreadoEnModal.responsable!,
+    tipoConsumo: tipoInterno,
+    catalogId: "meds",
+    fecha: "2026-11-30",
+    usuarioRegistro: "admin",
+    productosActuales: inventory,
+    consumosActuales: [],
+    items: itemsParaConsumir
+  });
+
+  assert.equal(consumoConfirmado.exito, true);
+  assert.equal(consumoConfirmado.consumo?.departamentoNombre, "Cardiología Clínica");
+  assert.equal(consumoConfirmado.consumo?.responsableNombre, "Dr. Héctor Almánzar");
+  assert.equal(consumoConfirmado.consumo?.totalUnidades, 12);
+});
+
+test("16. Protección anti-bloqueo (withFirestoreTimeout) cuando Firestore excede cuota o tarda en responder", async () => {
+  const start = Date.now();
+  // Simulamos una promesa de Firestore colgada indefinidamente (como ocurre en backoff por resource-exhausted)
+  const neverResolvingPromise = new Promise<void>(() => {});
+  let timedOutCode = "";
+  try {
+    await withFirestoreTimeout(neverResolvingPromise, 120);
+  } catch (err: any) {
+    timedOutCode = err?.code || "error";
+  }
+  const elapsed = Date.now() - start;
+
+  assert.equal(timedOutCode, "deadline-exceeded", "Debe cortar la espera con código deadline-exceeded sin bloquear la aplicación");
+  assert.ok(elapsed < 1000, "Debe liberar el botón de guardado rápidamente sin quedarse en 'Guardando...'");
+});
+

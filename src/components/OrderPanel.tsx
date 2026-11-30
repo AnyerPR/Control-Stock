@@ -258,9 +258,18 @@ export default function OrderPanel({
     setNuevoRespDept(selectedDepartamento);
   }, [selectedDepartamento]);
 
+  const effectiveNuevoRespDept = useMemo(
+    () =>
+      nuevoRespDept.trim() ||
+      selectedDepartamento.trim() ||
+      departamentosDisponibles[0]?.nombre ||
+      "Enfermería",
+    [nuevoRespDept, selectedDepartamento, departamentosDisponibles]
+  );
+
   const titularesParaNuevoSubalterno = useMemo(
-    () => getResponsablesTitularesPorDepartamento(responsables, nuevoRespDept || selectedDepartamento),
-    [responsables, nuevoRespDept, selectedDepartamento]
+    () => getResponsablesTitularesPorDepartamento(responsables, effectiveNuevoRespDept),
+    [responsables, effectiveNuevoRespDept]
   );
 
   useEffect(() => {
@@ -327,10 +336,15 @@ export default function OrderPanel({
   );
 
   const handleCreateNuevoResp = async () => {
-    if (savingNuevoResp || !nuevoRespNombre.trim()) return;
+    if (savingNuevoResp) return;
+    if (!nuevoRespNombre.trim()) {
+      playSound("negative");
+      showToast?.("Ingrese el nombre completo del responsable o subalterno.");
+      return;
+    }
     setSavingNuevoResp(true);
     try {
-      const targetDept = nuevoRespDept || selectedDepartamento;
+      const targetDept = effectiveNuevoRespDept;
       const superiorObj =
         titularesParaNuevoSubalterno.find((t) => t.id === nuevoRespSuperiorId) ||
         titularesParaNuevoSubalterno[0];
@@ -641,7 +655,7 @@ export default function OrderPanel({
                   className="w-full min-h-[40px] bg-slate-50 rounded-lg border border-slate-200 px-3 py-2 text-xs font-bold text-slate-800"
                 />
                 <select
-                  value={nuevoRespDept}
+                  value={effectiveNuevoRespDept}
                   onChange={(e) => setNuevoRespDept(e.target.value)}
                   className="w-full min-h-[40px] bg-slate-50 rounded-lg border border-slate-200 px-3 py-2 text-xs font-bold text-slate-800"
                 >
