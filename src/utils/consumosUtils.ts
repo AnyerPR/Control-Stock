@@ -69,13 +69,41 @@ export const DEPARTAMENTOS_BASE_REQUERIDOS = [
   "Central de Equipos"
 ] as const;
 
+const CANONICAL_DEPARTAMENTO_ALIASES: Record<string, string> = {
+  archiv: "archivo",
+  "almacen y suministro": "almacen",
+  "almacen y suministros": "almacen",
+  cirugia: "cirujia",
+  "cirugia general": "cirujia",
+  "consulta adolescente": "consulta adolecentes",
+  "consulta adolescentes": "consulta adolecentes",
+  "consulta adolecente": "consulta adolecentes",
+  "farmacia clinica": "farmacia",
+  "farmacia emergencias": "farmacia emergencia",
+  "salud mental": "salud mental(consulta)",
+  "salud mental (consulta)": "salud mental(consulta)",
+  urgencias: "emergencia",
+  urgencia: "emergencia",
+  emergencias: "emergencia",
+  "cuentas por cobrar": "cuantas por cobrar",
+  "area de vacunas": "area de vacuna",
+  estadistica: "estadisticas",
+  "servicio generales": "servicios generales",
+  "servicio general": "servicios generales",
+  "sub-direccion": "sub direccion",
+  subdireccion: "sub direccion",
+  "dra yakaira garcia": "dra. yakaira garcia",
+  "cordinacion medica": "coordinacion medica",
+  "recursos humano": "recursos humanos",
+  "central de equipo": "central de equipos"
+};
+
 const CANONICAL_DEPARTAMENTO_NAMES: Record<string, string> = {
   mantenimiento: "Mantenimiento",
   produccion: "Producción",
   administracion: "Administración",
   logistica: "Logística",
   almacen: "Almacen",
-  "almacen y suministro": "Almacén y Suministro",
   direccion: "Direccion",
   "mama canguro": "Mama Canguro",
   cirujia: "Cirujia",
@@ -91,7 +119,6 @@ const CANONICAL_DEPARTAMENTO_NAMES: Record<string, string> = {
   facturacion: "Facturacion",
   "atencion al usuario": "Atencion al Usuario",
   "salud mental(consulta)": "Salud Mental(Consulta)",
-  "salud mental (consulta)": "Salud Mental(Consulta)",
   "sala salud mental": "Sala Salud Mental",
   archivo: "Archivo",
   "cuantas por cobrar": "Cuantas por Cobrar",
@@ -124,7 +151,6 @@ const CANONICAL_DEPARTAMENTO_NAMES: Record<string, string> = {
   "medico general": "Medico General",
   "asistente de direccion": "Asistente de Direccion",
   "dra. yakaira garcia": "Dra. Yakaira Garcia",
-  "dra yakaira garcia": "Dra. Yakaira Garcia",
   vacuna: "Vacuna",
   "servicios generales": "Servicios Generales",
   "central de equipos": "Central de Equipos"
@@ -139,20 +165,26 @@ export function normalizeTextToken(value: string | undefined | null): string {
     .replace(/\s+/g, " ");
 }
 
+export function getCanonicalDepartamentoKey(rawName: string | undefined | null): string {
+  const token = normalizeTextToken(rawName);
+  if (!token) return "";
+  return CANONICAL_DEPARTAMENTO_ALIASES[token] || token;
+}
+
 export function formatDepartamentoNombre(rawName: string | undefined | null): string {
   const cleaned = String(rawName || "")
     .trim()
     .replace(/\s+/g, " ");
   if (!cleaned) return "";
-  const token = normalizeTextToken(cleaned);
-  if (CANONICAL_DEPARTAMENTO_NAMES[token]) {
-    return CANONICAL_DEPARTAMENTO_NAMES[token];
+  const canonicalKey = getCanonicalDepartamentoKey(cleaned);
+  if (CANONICAL_DEPARTAMENTO_NAMES[canonicalKey]) {
+    return CANONICAL_DEPARTAMENTO_NAMES[canonicalKey];
   }
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
 export function getCanonicalDepartamentoId(rawName: string | undefined | null): string {
-  const token = normalizeTextToken(rawName);
+  const token = getCanonicalDepartamentoKey(rawName);
   const slug = token
     .replace(/[^a-z0-9]/g, "-")
     .replace(/-+/g, "-")
@@ -173,7 +205,7 @@ function hasDiacritics(text: string): boolean {
 
 /**
  * Deduplica una lista de departamentos eliminando cualquier duplicado aunque difiera
- * en mayúsculas/minúsculas, acentos o espacios múltiples, y devuelve también los IDs
+ * en mayúsculas/minúsculas, acentos, plurales o variantes tipográficas, y devuelve también los IDs
  * duplicados sobrantes para poder limpiarlos de Firestore.
  */
 export function deduplicateDepartamentosList(existing: Departamento[] = []): {
@@ -185,13 +217,17 @@ export function deduplicateDepartamentosList(existing: Departamento[] = []): {
 
   for (const item of existing || []) {
     if (!item || !item.nombre) continue;
-    const token = normalizeTextToken(item.nombre);
+    const rawToken = normalizeTextToken(item.nombre);
+    const token = getCanonicalDepartamentoKey(item.nombre);
     if (!token) continue;
 
     const canonicalId = getCanonicalDepartamentoId(token);
+    const canonicalName = formatDepartamentoNombre(item.nombre);
     const itemScore =
+      (rawToken === token ? 8 : 0) +
       (item.id === canonicalId ? 4 : 0) +
-      (hasDiacritics(item.nombre) ? 2 : 0) +
+      (item.nombre.trim() === canonicalName ? 2 : 0) +
+      (hasDiacritics(item.nombre) ? 1 : 0) +
       (hasUpperCaseInitial(item.nombre) ? 1 : 0);
 
     const currentEntry = byToken.get(token);
@@ -199,7 +235,8 @@ export function deduplicateDepartamentosList(existing: Departamento[] = []): {
       byToken.set(token, {
         dept: {
           ...item,
-          nombre: formatDepartamentoNombre(item.nombre)
+          id: item.id || canonicalId,
+          nombre: canonicalName
         },
         score: itemScore
       });
@@ -213,7 +250,8 @@ export function deduplicateDepartamentosList(existing: Departamento[] = []): {
       byToken.set(token, {
         dept: {
           ...item,
-          nombre: formatDepartamentoNombre(item.nombre),
+          id: item.id || canonicalId,
+          nombre: canonicalName,
           activo: item.activo !== false && currentEntry.dept.activo !== false
         },
         score: itemScore
@@ -234,7 +272,7 @@ export function deduplicateDepartamentosList(existing: Departamento[] = []): {
 /**
  * Combina los departamentos existentes con los departamentos base requeridos
  * eliminando cualquier duplicado tanto en la lista existente como en los candidatos
- * (comparación insensible a mayúsculas, minúsculas y acentos).
+ * (comparación insensible a mayúsculas, minúsculas, acentos y variantes/alias).
  */
 export function mergeDepartamentosSinDuplicados(
   existing: Departamento[] = [],
@@ -242,15 +280,15 @@ export function mergeDepartamentosSinDuplicados(
 ): Departamento[] {
   const { deduplicated } = deduplicateDepartamentosList(existing);
   const result: Departamento[] = [...deduplicated];
-  const seen = new Set<string>(result.map((d) => normalizeTextToken(d.nombre)));
+  const seen = new Set<string>(result.map((d) => getCanonicalDepartamentoKey(d.nombre)));
 
   const allCandidates = [...DEPARTAMENTOS_BASE_REQUERIDOS, ...extraNames];
   for (const baseName of allCandidates) {
-    const token = normalizeTextToken(baseName);
+    const token = getCanonicalDepartamentoKey(baseName);
     if (token && !seen.has(token)) {
       seen.add(token);
       result.push({
-        id: getCanonicalDepartamentoId(baseName),
+        id: getCanonicalDepartamentoId(token),
         nombre: formatDepartamentoNombre(baseName),
         activo: true,
         createdAt: 1700000000000
@@ -272,36 +310,56 @@ export function buscarDepartamentosInteligente(
   departamentos: Departamento[] = [],
   query: string | undefined | null
 ): Departamento[] {
-  const activeDepts = (departamentos || []).filter((d) => d && d.nombre && d.activo !== false);
+  const { deduplicated } = deduplicateDepartamentosList(departamentos);
+  const activeDepts = deduplicated.filter((d) => d && d.nombre && d.activo !== false);
   const normQuery = normalizeTextToken(query).replace(/\s+/g, " ");
   if (!normQuery) {
     return [...activeDepts].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
   }
 
+  const canonicalQuery = getCanonicalDepartamentoKey(normQuery);
   const queryTokens = normQuery.split(/[\s,.;/()-]+/).filter(Boolean);
 
   const scored: Array<{ dept: Departamento; score: number }> = [];
 
   for (const dept of activeDepts) {
     const normName = normalizeTextToken(dept.nombre).replace(/\s+/g, " ");
+    const canonicalName = getCanonicalDepartamentoKey(dept.nombre);
     if (!normName) continue;
 
-    const nameWords = normName.split(/[\s,.;/()-]+/).filter(Boolean);
-    const initials = nameWords.map((w) => w[0] || "").join("");
+    // Incluir sinónimos ortográficos asociados al departamento canónico para encontrar "cirugia" -> "Cirujia", "adolescente" -> "Consulta Adolecentes", etc.
+    const aliasTerms: string[] = [];
+    for (const [aliasKey, targetCanon] of Object.entries(CANONICAL_DEPARTAMENTO_ALIASES)) {
+      if (targetCanon === canonicalName) {
+        aliasTerms.push(aliasKey);
+      }
+    }
+    const searchableCorpus = [normName, ...aliasTerms].join(" ");
 
-    const matchesFullSubstring = normName.includes(normQuery);
+    const nameWords = searchableCorpus.split(/[\s,.;/()-]+/).filter(Boolean);
+    const primaryWords = normName.split(/[\s,.;/()-]+/).filter(Boolean);
+    const initials = primaryWords.map((w) => w[0] || "").join("");
+
+    const matchesExactCanonical = canonicalName === canonicalQuery;
+    const matchesFullSubstring =
+      normName.includes(normQuery) || searchableCorpus.includes(normQuery);
     const matchesAllTokens =
-      queryTokens.length > 0 && queryTokens.every((tok) => normName.includes(tok));
+      queryTokens.length > 0 && queryTokens.every((tok) => searchableCorpus.includes(tok));
     const matchesInitials = normQuery.length >= 2 && initials.includes(normQuery);
 
-    if (!matchesFullSubstring && !matchesAllTokens && !matchesInitials) {
+    if (
+      !matchesExactCanonical &&
+      !matchesFullSubstring &&
+      !matchesAllTokens &&
+      !matchesInitials
+    ) {
       continue;
     }
 
     let score = 10;
-    if (normName === normQuery) {
+    if (normName === normQuery || matchesExactCanonical) {
       score = 100;
-    } else if (normName.startsWith(normQuery)) {
+    } else if (normName.startsWith(normQuery) || aliasTerms.some((a) => a.startsWith(normQuery))) {
       score = 85;
     } else if (nameWords.some((w) => w.startsWith(normQuery))) {
       score = 70;
@@ -398,6 +456,7 @@ export function sanitizeResponsableItem(
   sedeId: string = DEFAULT_FARMACIA_ID
 ): ResponsableDepartamento {
   const isSub = Boolean(r.esSubalterno);
+  const canonicalDeptName = formatDepartamentoNombre(r.departamentoNombre);
   const clean: ResponsableDepartamento = {
     id: String(r.id || `resp-${Date.now()}`),
     nombre: String(r.nombre || "").trim(),
@@ -406,8 +465,8 @@ export function sanitizeResponsableItem(
     ).trim(),
     departamentoId:
       r.departamentoId ||
-      `dept-${normalizeTextToken(r.departamentoNombre).replace(/[^a-z0-9]/g, "-")}`,
-    departamentoNombre: String(r.departamentoNombre || "").trim(),
+      getCanonicalDepartamentoId(canonicalDeptName),
+    departamentoNombre: canonicalDeptName,
     sedeId: r.sedeId || sedeId,
     telefono: String(r.telefono || "").trim(),
     correo: String(r.correo || "").trim(),
@@ -466,7 +525,7 @@ export function mergeResponsablesLists(
 
   const getSemanticKey = (r: ResponsableDepartamento): string => {
     const nameKey = normalizeTextToken(r.nombre);
-    const deptKey = normalizeTextToken(r.departamentoNombre);
+    const deptKey = getCanonicalDepartamentoKey(r.departamentoNombre);
     return `${nameKey}::${deptKey}`;
   };
 
@@ -730,14 +789,14 @@ export function getResponsablesTitularesPorDepartamento(
   responsables: ResponsableDepartamento[],
   departamentoNombre: string
 ): ResponsableDepartamento[] {
-  const deptNorm = normalizeTextToken(departamentoNombre);
+  const deptNorm = getCanonicalDepartamentoKey(departamentoNombre);
   if (!deptNorm) return [];
   return responsables
     .filter(
       (r) =>
         r.activo !== false &&
         !r.esSubalterno &&
-        normalizeTextToken(r.departamentoNombre) === deptNorm
+        getCanonicalDepartamentoKey(r.departamentoNombre) === deptNorm
     )
     .sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
 }
@@ -751,13 +810,13 @@ export function getPersonalPorDepartamento(
   responsables: ResponsableDepartamento[],
   departamentoNombre: string
 ): ResponsableDepartamento[] {
-  const deptNorm = normalizeTextToken(departamentoNombre);
+  const deptNorm = getCanonicalDepartamentoKey(departamentoNombre);
   if (!deptNorm) return [];
   return responsables
     .filter(
       (r) =>
         r.activo !== false &&
-        normalizeTextToken(r.departamentoNombre) === deptNorm
+        getCanonicalDepartamentoKey(r.departamentoNombre) === deptNorm
     )
     .sort((a, b) => {
       const aSub = a.esSubalterno ? 1 : 0;
@@ -835,7 +894,7 @@ export async function registrarNuevoResponsableRapido(params: {
   const duplicate = currentList.find(
     (r) =>
       normalizeTextToken(r.nombre) === normalizeTextToken(cleanName) &&
-      normalizeTextToken(r.departamentoNombre) === normalizeTextToken(cleanDept)
+      getCanonicalDepartamentoKey(r.departamentoNombre) === getCanonicalDepartamentoKey(cleanDept)
   );
 
   if (duplicate) {
@@ -866,7 +925,7 @@ export async function registrarNuevoResponsableRapido(params: {
       exito: false,
       responsable: duplicate,
       listaActualizada: currentList,
-      error: `La persona "${cleanName}" ya está registrada en el departamento "${cleanDept}".`
+      error: `La persona "${cleanName}" ya está registrada en el departamento "${formatDepartamentoNombre(cleanDept)}".`
     };
   }
 
@@ -875,6 +934,7 @@ export async function registrarNuevoResponsableRapido(params: {
     : "Responsable del Departamento";
 
   const nowTs = Date.now();
+  const canonicalDept = formatDepartamentoNombre(cleanDept);
   const newResp = sanitizeResponsableItem(
     {
       id: `resp-${normalizeTextToken(cleanName).replace(/[^a-z0-9]/g, "-")}-${nowTs.toString(36)}`,
@@ -882,8 +942,8 @@ export async function registrarNuevoResponsableRapido(params: {
       cargo: (params.cargo || defaultCargo).trim(),
       departamentoId:
         params.departamentoId ||
-        `dept-${normalizeTextToken(cleanDept).replace(/[^a-z0-9]/g, "-")}`,
-      departamentoNombre: cleanDept,
+        getCanonicalDepartamentoId(canonicalDept),
+      departamentoNombre: canonicalDept,
       sedeId: tenant,
       telefono: (params.telefono || "").trim(),
       correo: (params.correo || "").trim(),
@@ -904,7 +964,7 @@ export async function registrarNuevoResponsableRapido(params: {
     if (
       !isSubalterno &&
       r.esSubalterno &&
-      normalizeTextToken(r.departamentoNombre) === normalizeTextToken(cleanDept) &&
+      getCanonicalDepartamentoKey(r.departamentoNombre) === getCanonicalDepartamentoKey(cleanDept) &&
       !r.responsableSuperiorId
     ) {
       return sanitizeResponsableItem(
@@ -951,14 +1011,14 @@ export function validarRelacionResponsableDepartamento(params: {
     };
   }
 
-  const cleanTargetDept = normalizeTextToken(departamentoNombre);
-  const cleanRespDept = normalizeTextToken(responsable.departamentoNombre);
+  const cleanTargetDept = getCanonicalDepartamentoKey(departamentoNombre);
+  const cleanRespDept = getCanonicalDepartamentoKey(responsable.departamentoNombre);
 
   if (!cleanTargetDept) {
     return { valido: false, mensaje: "Debe seleccionar un departamento destinatario." };
   }
 
-  // Coincidencia directa o parcial entre "Farmacia" y "Farmacia Clínica"
+  // Coincidencia directa canónica o entre "Farmacia" y "Farmacia Clínica"
   const sameDept =
     cleanRespDept === cleanTargetDept ||
     (cleanRespDept.includes("farmacia") && cleanTargetDept.includes("farmacia")) ||
@@ -1788,7 +1848,11 @@ export function calcularResumenPorDepartamento(
   let totalExternoOperaciones = 0;
 
   for (const con of consumos) {
-    const deptName = (con.departamentoNombre || "Sin Departamento").trim();
+    const rawDeptName = (con.departamentoNombre || "Sin Departamento").trim();
+    const deptName =
+      rawDeptName === "Sin Departamento"
+        ? "Sin Departamento"
+        : formatDepartamentoNombre(rawDeptName) || "Sin Departamento";
     if (!byDept.has(deptName)) {
       byDept.set(deptName, []);
     }

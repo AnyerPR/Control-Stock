@@ -1,4 +1,4 @@
-const CACHE_NAME = 'farmacia-stock-v5';
+const CACHE_NAME = 'farmacia-stock-v6';
 const APP_SHELL_RELATIVE = [
   './',
   './index.html',

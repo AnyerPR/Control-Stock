@@ -913,23 +913,7 @@ export default function App() {
           localStorage.setItem("offline_departamentos", JSON.stringify(cleanDepts));
         } catch (e) {}
       } else {
-        const defaultDepts = [
-          "Farmacia",
-          "Laboratorio",
-          "Enfermería",
-          "Administración",
-          "Emergencia",
-          "Almacén y Suministro",
-          "Odontología",
-          "Quirófano",
-          "Urgencias",
-          "Pediatría",
-          "Gineco-Obstetricia",
-          "Cirugía General",
-          "Consulta Externa",
-          "Farmacia Clínica"
-        ];
-        const initialDepts = mergeDepartamentosSinDuplicados([], defaultDepts);
+        const initialDepts = mergeDepartamentosSinDuplicados([]);
         setDepartamentos(initialDepts);
         localStorage.setItem("offline_departamentos", JSON.stringify(initialDepts));
       }

@@ -80,7 +80,7 @@ export default function SolicitudesPanel({ currentUser, activePeriod, showToast,
   const tenantKey = currentUser.farmaciaId || getActiveFarmaciaId();
   const initialCache = cachedSolicitudesByTenant.get(tenantKey);
   const dynamicDepts = useMemo(
-    () => mergeDepartamentosSinDuplicados(departamentos, DEPARTAMENTOS).map((d) => d.nombre),
+    () => mergeDepartamentosSinDuplicados(departamentos).map((d) => d.nombre),
     [departamentos]
   );
   const isAdmin = currentUser.rol === "Administrador";

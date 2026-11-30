@@ -715,7 +715,7 @@ test("11. Buscador inteligente de departamentos: coincidencias parciales, sin di
   );
   assert.equal(
     buscarDepartamentosInteligente(departamentos, "almacen sum")[0]?.nombre,
-    "Almacén y Suministro"
+    "Almacen"
   );
 });
 
@@ -751,4 +751,87 @@ test("12. Eliminación total de departamentos duplicados (mayúsculas/minúscula
   const rayosx = merged.find((d) => d.nombre === "Rayos X");
   assert.ok(rayosx, "Debe conservar la versión con mayúscula inicial 'Rayos X'");
   assert.equal(rayosx.id, "dept-7");
+});
+
+test("13. Unificación de variantes y plurales del usuario Ivelyn (cero duplicados entre Firestore, localStorage y lista base)", () => {
+  const remoteAndLocalVariants = [
+    { id: "dept-almac-n-y-suministro", nombre: "Almacén y Suministro", activo: true, createdAt: 1700000000000 },
+    { id: "dept-almacen", nombre: "Almacen", activo: true, createdAt: 1700000000100 },
+    { id: "dept-cirug-a-general", nombre: "Cirugía General", activo: true, createdAt: 1700000000200 },
+    { id: "dept-cirujia", nombre: "Cirujia", activo: true, createdAt: 1700000000300 },
+    { id: "dept-consulta-adolescente-mwxr2hn2", nombre: "Consulta Adolescente", activo: true, createdAt: 1700000000400 },
+    { id: "dept-consulta-adolecentes", nombre: "Consulta Adolecentes", activo: true, createdAt: 1700000000500 },
+    { id: "dept-farmacia-cl-nica", nombre: "Farmacia Clínica", activo: true, createdAt: 1700000000600 },
+    { id: "dept-farmacia", nombre: "Farmacia", activo: true, createdAt: 1700000000700 },
+    { id: "dept-farmacia-emergencias-mwtbd5l2", nombre: "Farmacia Emergencias", activo: true, createdAt: 1700000000800 },
+    { id: "dept-farmacia-emergencia", nombre: "Farmacia Emergencia", activo: true, createdAt: 1700000000900 },
+    { id: "dept-salud-mental-mx3b6ks8", nombre: "Salud mental", activo: true, createdAt: 1700000001000 },
+    { id: "dept-salud-mental-consulta", nombre: "Salud Mental(Consulta)", activo: true, createdAt: 1700000001100 },
+    { id: "dept-urgencias", nombre: "Urgencias", activo: true, createdAt: 1700000001200 },
+    { id: "dept-emergencia", nombre: "Emergencia", activo: true, createdAt: 1700000001300 },
+    { id: "dept-archiv", nombre: "archiv", activo: true, createdAt: 1700000001400 },
+    { id: "dept-archivo", nombre: "Archivo", activo: true, createdAt: 1700000001500 },
+    { id: "dept-cocina-lower", nombre: "cocina", activo: true, createdAt: 1700000001600 },
+    { id: "dept-cocina", nombre: "Cocina", activo: true, createdAt: 1700000001700 }
+  ];
+
+  const merged = mergeDepartamentosSinDuplicados(remoteAndLocalVariants);
+
+  // Ninguno de los nombres duplicados/variantes antiguos debe coexistir como segundo ítem
+  assert.equal(merged.filter((d) => d.nombre.toLowerCase().includes("almac")).length, 1);
+  assert.equal(merged.filter((d) => d.nombre.toLowerCase().includes("ciru")).length, 1);
+  assert.equal(merged.filter((d) => d.nombre.toLowerCase().includes("adole")).length, 1);
+  assert.equal(merged.filter((d) => d.nombre === "Farmacia" || d.nombre === "Farmacia Clínica").length, 1);
+  assert.equal(merged.filter((d) => d.nombre.toLowerCase().includes("farmacia emergencia")).length, 1);
+  assert.equal(merged.filter((d) => d.nombre.toLowerCase().includes("salud mental") && !d.nombre.toLowerCase().includes("sala")).length, 1);
+  assert.equal(merged.filter((d) => d.nombre === "Emergencia" || d.nombre === "Urgencias").length, 1);
+  assert.equal(merged.filter((d) => d.nombre.toLowerCase().startsWith("archiv")).length, 1);
+  assert.equal(merged.filter((d) => d.nombre.toLowerCase() === "cocina").length, 1);
+
+  // Verificar que los responsables registrados bajo variantes antiguas se resuelven bajo el departamento canónico
+  const responsablesVariantes = [
+    {
+      id: "r1",
+      nombre: "Lic. Elicia Melia Luciano",
+      cargo: "Responsable",
+      departamentoId: "dept-farmacia-emergencias-mwtbd5l2",
+      departamentoNombre: "Farmacia Emergencias",
+      sedeId: "sede-1",
+      activo: true,
+      createdAt: 1700000000000
+    },
+    {
+      id: "r2",
+      nombre: "Hilda",
+      cargo: "Responsable",
+      departamentoId: "dept-archiv",
+      departamentoNombre: "archiv",
+      sedeId: "sede-1",
+      activo: true,
+      createdAt: 1700000000000
+    },
+    {
+      id: "r3",
+      nombre: "Micaela",
+      cargo: "Responsable",
+      departamentoId: "dept-salud-mental",
+      departamentoNombre: "salud mental",
+      sedeId: "sede-1",
+      activo: true,
+      createdAt: 1700000000000
+    }
+  ];
+
+  assert.equal(
+    getPersonalPorDepartamento(responsablesVariantes, "Farmacia Emergencia")[0]?.nombre,
+    "Lic. Elicia Melia Luciano"
+  );
+  assert.equal(
+    getPersonalPorDepartamento(responsablesVariantes, "Archivo")[0]?.nombre,
+    "Hilda"
+  );
+  assert.equal(
+    getPersonalPorDepartamento(responsablesVariantes, "Salud Mental(Consulta)")[0]?.nombre,
+    "Micaela"
+  );
 });

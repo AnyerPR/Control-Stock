@@ -22,6 +22,7 @@ import {
   ensureLicIrisAybarPresent,
   formatDepartamentoNombre,
   getCanonicalDepartamentoId,
+  getCanonicalDepartamentoKey,
   getPersonalPorDepartamento,
   getResponsablesTitularesPorDepartamento,
   loadLocalConsumos,
@@ -144,7 +145,18 @@ export default function ConsumosPanel({
     if (typeof window === "undefined" || !window.localStorage) return [];
     try {
       const raw = localStorage.getItem("offline_departamentos");
-      return raw ? JSON.parse(raw) : [];
+      const parsed = raw ? JSON.parse(raw) : [];
+      const cleaned = mergeDepartamentosSinDuplicados(
+        (Array.isArray(parsed) ? parsed : []).filter(
+          (d) =>
+            d &&
+            d.nombre &&
+            normalizeTextToken(d.nombre) !== "quirofano" &&
+            normalizeTextToken(d.nombre) !== "gineco-obstetricia"
+        )
+      );
+      localStorage.setItem("offline_departamentos", JSON.stringify(cleaned));
+      return cleaned;
     } catch {
       return [];
     }
@@ -425,9 +437,9 @@ export default function ConsumosPanel({
   );
 
   const exactDeptMatchExists = useMemo(() => {
-    const q = normalizeTextToken(deptSearchQuery);
+    const q = getCanonicalDepartamentoKey(deptSearchQuery);
     if (!q) return true;
-    return departamentosDisponibles.some((d) => normalizeTextToken(d.nombre) === q);
+    return departamentosDisponibles.some((d) => getCanonicalDepartamentoKey(d.nombre) === q);
   }, [departamentosDisponibles, deptSearchQuery]);
 
   const filteredDepartamentosForModal = useMemo(
@@ -436,9 +448,9 @@ export default function ConsumosPanel({
   );
 
   const exactModalDeptMatchExists = useMemo(() => {
-    const q = normalizeTextToken(modalDeptSearchQuery);
+    const q = getCanonicalDepartamentoKey(modalDeptSearchQuery);
     if (!q) return true;
-    return departamentosDisponibles.some((d) => normalizeTextToken(d.nombre) === q);
+    return departamentosDisponibles.some((d) => getCanonicalDepartamentoKey(d.nombre) === q);
   }, [departamentosDisponibles, modalDeptSearchQuery]);
 
   const filteredCatalogosForDropdown = useMemo(() => {
@@ -480,7 +492,7 @@ export default function ConsumosPanel({
       if (options.createDeptAndSelect) {
         const formattedDeptName = formatDepartamentoNombre(name);
         const existingDept = departamentosDisponibles.find(
-          (d) => normalizeTextToken(d.nombre) === normalizeTextToken(formattedDeptName)
+          (d) => getCanonicalDepartamentoKey(d.nombre) === getCanonicalDepartamentoKey(formattedDeptName)
         );
         if (existingDept) {
           setSelectedDepartamento(existingDept.nombre);

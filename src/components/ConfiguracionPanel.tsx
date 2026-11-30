@@ -30,6 +30,7 @@ import {
   ensureLicIrisAybarPresent,
   formatDepartamentoNombre,
   getCanonicalDepartamentoId,
+  getCanonicalDepartamentoKey,
   getResponsablesTitularesPorDepartamento,
   loadLocalResponsables,
   loadLocalTiposConsumo,
@@ -877,8 +878,8 @@ export default function ConfiguracionPanel({
     const rawName = newDeptName.trim();
     if (!rawName) return;
 
-    const normName = normalizeTextToken(rawName);
-    if (mergedDepartamentos.some((d) => normalizeTextToken(d.nombre) === normName)) {
+    const normName = getCanonicalDepartamentoKey(rawName);
+    if (mergedDepartamentos.some((d) => getCanonicalDepartamentoKey(d.nombre) === normName)) {
       playSound("negative");
       showToast("Ya existe un departamento con ese nombre (no se permiten duplicados).");
       return;
@@ -930,10 +931,10 @@ export default function ConfiguracionPanel({
     const rawName = editDeptName.trim();
     if (!rawName) return;
 
-    const normName = normalizeTextToken(rawName);
+    const normName = getCanonicalDepartamentoKey(rawName);
     if (
       mergedDepartamentos.some(
-        (d) => d.id !== editingDept.id && normalizeTextToken(d.nombre) === normName
+        (d) => d.id !== editingDept.id && getCanonicalDepartamentoKey(d.nombre) === normName
       )
     ) {
       playSound("negative");

@@ -42,7 +42,7 @@
           if (clearSession) {
             localStorage.removeItem('current_user');
           }
-          localStorage.setItem('pwa_cache_v5_migrated', '1');
+          localStorage.setItem('pwa_cache_v6_migrated', '1');
         } catch (err) {
           console.warn('Error cleaning PWA caches:', err);
         }
@@ -53,18 +53,21 @@
         window.location.replace(cleanUrl);
       };
 
-      // One-time migration to purge old caches so the new logo and relative manifest load immediately
+      // One-time migration to purge old caches and legacy duplicate department cache
       (function () {
         try {
-          if (localStorage.getItem('pwa_cache_v5_migrated') !== '1' && 'caches' in window) {
-            caches.keys().then(function (names) {
-              names.forEach(function (name) {
-                if (name !== 'farmacia-stock-v5') {
-                  caches.delete(name);
-                }
+          if (localStorage.getItem('pwa_cache_v6_migrated') !== '1') {
+            localStorage.removeItem('offline_departamentos');
+            if ('caches' in window) {
+              caches.keys().then(function (names) {
+                names.forEach(function (name) {
+                  if (name !== 'farmacia-stock-v6') {
+                    caches.delete(name);
+                  }
+                });
               });
-            });
-            localStorage.setItem('pwa_cache_v5_migrated', '1');
+            }
+            localStorage.setItem('pwa_cache_v6_migrated', '1');
           }
         } catch (e) {}
       })();
@@ -85,8 +88,8 @@
 
           if (isChunkError && !window.__REACT_APP_MOUNTED__) {
             try {
-              if (!sessionStorage.getItem('pwa_auto_repaired_v5')) {
-                sessionStorage.setItem('pwa_auto_repaired_v5', '1');
+              if (!sessionStorage.getItem('pwa_auto_repaired_v6')) {
+                sessionStorage.setItem('pwa_auto_repaired_v6', '1');
                 window.__repairMobilePWA(false);
               }
             } catch (e) {}
