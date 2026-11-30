@@ -12,29 +12,122 @@ import { db, DEFAULT_FARMACIA_ID, getActiveFarmaciaId, tenantCollection, tenantD
 import { doc, getDocs, runTransaction, setDoc } from "firebase/firestore";
 
 export const DEPARTAMENTOS_BASE_REQUERIDOS = [
-  "Farmacia",
-  "Laboratorio",
-  "Enfermería",
+  "Mantenimiento",
+  "Producción",
   "Administración",
-  "Emergencia"
+  "Logística",
+  "Almacen",
+  "Direccion",
+  "Mama Canguro",
+  "Cirujia",
+  "Farmacia",
+  "Farmacia Internamiento",
+  "Farmacia Emergencia",
+  "Laboratorio",
+  "Emergencia",
+  "Sub Direccion",
+  "Compras",
+  "Contabilidad",
+  "Tecnologia",
+  "Facturacion",
+  "Atencion al Usuario",
+  "Salud Mental(Consulta)",
+  "Sala Salud Mental",
+  "Archivo",
+  "Cuantas por Cobrar",
+  "Seguridad",
+  "Mayordomia",
+  "Cocina",
+  "Coordinacion Medica",
+  "Ucip",
+  "Area de Vih",
+  "Consulta Adolecentes",
+  "Consulta Externa",
+  "Facturacion Gerencia",
+  "Area de Vacuna",
+  "Lavanderia",
+  "Odontologia",
+  "Triaje",
+  "Auditoria",
+  "Epidemiologia",
+  "Rayos X",
+  "Recursos Humanos",
+  "Planificacion",
+  "Estadisticas",
+  "Libre Acceso a la Informacion",
+  "Enfermería",
+  "Juridica",
+  "Descanso Medico",
+  "Pediatria",
+  "Trabajo Social",
+  "Residente Medico",
+  "Medico General",
+  "Asistente de Direccion",
+  "Dra. Yakaira Garcia",
+  "Vacuna",
+  "Servicios Generales",
+  "Central de Equipos"
 ] as const;
 
 const CANONICAL_DEPARTAMENTO_NAMES: Record<string, string> = {
-  farmacia: "Farmacia",
-  laboratorio: "Laboratorio",
-  enfermeria: "Enfermería",
+  mantenimiento: "Mantenimiento",
+  produccion: "Producción",
   administracion: "Administración",
-  emergencia: "Emergencia",
+  logistica: "Logística",
+  almacen: "Almacen",
   "almacen y suministro": "Almacén y Suministro",
-  odontologia: "Odontología",
-  quirofano: "Quirófano",
-  urgencias: "Urgencias",
-  pediatria: "Pediatría",
-  "gineco-obstetricia": "Gineco-Obstetricia",
-  "cirugia general": "Cirugía General",
+  direccion: "Direccion",
+  "mama canguro": "Mama Canguro",
+  cirujia: "Cirujia",
+  farmacia: "Farmacia",
+  "farmacia internamiento": "Farmacia Internamiento",
+  "farmacia emergencia": "Farmacia Emergencia",
+  laboratorio: "Laboratorio",
+  emergencia: "Emergencia",
+  "sub direccion": "Sub Direccion",
+  compras: "Compras",
+  contabilidad: "Contabilidad",
+  tecnologia: "Tecnologia",
+  facturacion: "Facturacion",
+  "atencion al usuario": "Atencion al Usuario",
+  "salud mental(consulta)": "Salud Mental(Consulta)",
+  "salud mental (consulta)": "Salud Mental(Consulta)",
+  "sala salud mental": "Sala Salud Mental",
+  archivo: "Archivo",
+  "cuantas por cobrar": "Cuantas por Cobrar",
+  seguridad: "Seguridad",
+  mayordomia: "Mayordomia",
+  cocina: "Cocina",
+  "coordinacion medica": "Coordinacion Medica",
+  ucip: "Ucip",
+  "area de vih": "Area de Vih",
+  "consulta adolecentes": "Consulta Adolecentes",
   "consulta externa": "Consulta Externa",
-  "farmacia clinica": "Farmacia Clínica",
-  "despacho / mostrador": "Despacho / Mostrador"
+  "facturacion gerencia": "Facturacion Gerencia",
+  "area de vacuna": "Area de Vacuna",
+  lavanderia: "Lavanderia",
+  odontologia: "Odontologia",
+  triaje: "Triaje",
+  auditoria: "Auditoria",
+  epidemiologia: "Epidemiologia",
+  "rayos x": "Rayos X",
+  "recursos humanos": "Recursos Humanos",
+  planificacion: "Planificacion",
+  estadisticas: "Estadisticas",
+  "libre acceso a la informacion": "Libre Acceso a la Informacion",
+  enfermeria: "Enfermería",
+  juridica: "Juridica",
+  "descanso medico": "Descanso Medico",
+  pediatria: "Pediatria",
+  "trabajo social": "Trabajo Social",
+  "residente medico": "Residente Medico",
+  "medico general": "Medico General",
+  "asistente de direccion": "Asistente de Direccion",
+  "dra. yakaira garcia": "Dra. Yakaira Garcia",
+  "dra yakaira garcia": "Dra. Yakaira Garcia",
+  vacuna: "Vacuna",
+  "servicios generales": "Servicios Generales",
+  "central de equipos": "Central de Equipos"
 };
 
 export function normalizeTextToken(value: string | undefined | null): string {
@@ -185,7 +278,7 @@ export function buscarDepartamentosInteligente(
     return [...activeDepts].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
   }
 
-  const queryTokens = normQuery.split(/[\s,.;/-]+/).filter(Boolean);
+  const queryTokens = normQuery.split(/[\s,.;/()-]+/).filter(Boolean);
 
   const scored: Array<{ dept: Departamento; score: number }> = [];
 
@@ -193,7 +286,7 @@ export function buscarDepartamentosInteligente(
     const normName = normalizeTextToken(dept.nombre).replace(/\s+/g, " ");
     if (!normName) continue;
 
-    const nameWords = normName.split(/[\s,.;/-]+/).filter(Boolean);
+    const nameWords = normName.split(/[\s,.;/()-]+/).filter(Boolean);
     const initials = nameWords.map((w) => w[0] || "").join("");
 
     const matchesFullSubstring = normName.includes(normQuery);

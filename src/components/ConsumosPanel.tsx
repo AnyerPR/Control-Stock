@@ -206,11 +206,21 @@ export default function ConsumosPanel({
       setResponsables(loadLocalResponsables(activeSedeId));
       setTiposConsumo(loadLocalTiposConsumo(activeSedeId));
       setConsumos(loadLocalConsumos(activeSedeId));
+      try {
+        const rawDepts = localStorage.getItem("offline_departamentos");
+        if (rawDepts) {
+          const parsed = JSON.parse(rawDepts);
+          if (Array.isArray(parsed)) {
+            setLocalCreatedDepts(parsed);
+          }
+        }
+      } catch {}
     };
 
     refreshLocal();
     window.addEventListener("consumos_config_updated", refreshLocal);
     window.addEventListener("consumos_registros_updated", refreshLocal);
+    window.addEventListener("offline_departamentos_update", refreshLocal);
 
     const isLocalFileMode = typeof window !== "undefined" && window.location.protocol === "file:";
     let unsubConfig: (() => void) | undefined;
@@ -272,6 +282,7 @@ export default function ConsumosPanel({
     return () => {
       window.removeEventListener("consumos_config_updated", refreshLocal);
       window.removeEventListener("consumos_registros_updated", refreshLocal);
+      window.removeEventListener("offline_departamentos_update", refreshLocal);
       if (unsubConfig) unsubConfig();
       if (unsubConsumos) unsubConsumos();
     };
@@ -280,10 +291,7 @@ export default function ConsumosPanel({
   // ============================================================================
   // ESTADOS DEL FORMULARIO DE REGISTRO DE NUEVO CONSUMO
   // ============================================================================
-  const canChooseAnyDepartment =
-    isAdmin ||
-    normalizeTextToken(currentUser.departamento).includes("farmacia") ||
-    normalizeTextToken(currentUser.departamento).includes("almacen");
+  const canChooseAnyDepartment = true;
 
   const initialDeptName = useMemo(() => {
     if (!canChooseAnyDepartment && currentUser.departamento) {
@@ -1852,6 +1860,33 @@ export default function ConsumosPanel({
                   </div>
                 </div>
 
+                {/* Botón directo "Crear Departamento" siempre visible debajo del buscador cuando el nombre escrito no existe */}
+                {deptSearchQuery.trim().length > 0 && !exactDeptMatchExists && (
+                  <div className="p-2.5 bg-teal-50 border border-teal-300 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-2xs">
+                    <div className="text-[11px] text-teal-950 font-semibold">
+                      El departamento <strong>«{deptSearchQuery.trim()}»</strong> no existe aún.
+                    </div>
+                    <button
+                      type="button"
+                      disabled={creatingCatalogInPlace}
+                      onClick={() =>
+                        handleCreateCatalogOrDeptInPlace(deptSearchQuery.trim(), {
+                          createDeptAndSelect: true,
+                          addCatalogToSearch: false
+                        })
+                      }
+                      className="py-2 px-3.5 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition cursor-pointer shadow-xs shrink-0"
+                    >
+                      <Plus className="w-4 h-4 shrink-0" />
+                      <span>
+                        {creatingCatalogInPlace
+                          ? "Creando..."
+                          : `Crear Departamento "${deptSearchQuery.trim()}"`}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
                 {/* Lista desplegable del buscador dinámico de Departamento Destinatario * */}
                 {isDeptDropdownOpen && canChooseAnyDepartment && (
                   <div className="z-30 w-full bg-white border border-teal-200 rounded-2xl shadow-lg overflow-hidden divide-y divide-slate-100">
@@ -1921,7 +1956,7 @@ export default function ConsumosPanel({
                       )}
                     </div>
 
-                    {/* Botón "Crear Departamento" cuando el nombre escrito no existe */}
+                    {/* Botón "Crear Departamento" en el pie del desplegable cuando el nombre escrito no existe */}
                     {deptSearchQuery.trim().length > 0 && !exactDeptMatchExists && (
                       <div className="p-2.5 bg-teal-50/80 border-t border-teal-200 space-y-1.5">
                         <button
@@ -1943,7 +1978,7 @@ export default function ConsumosPanel({
                           </span>
                         </button>
                         <p className="text-[10px] text-teal-800 font-semibold text-center">
-                          Se creará el departamento <strong>«{deptSearchQuery.trim()}»</strong> sin salir del módulo.
+                          Se creará y guardará el departamento <strong>«{deptSearchQuery.trim()}»</strong> sin salir del módulo.
                         </p>
                       </div>
                     )}
@@ -3969,7 +4004,7 @@ export default function ConsumosPanel({
                       type="button"
                       disabled={creatingCatalogInPlace}
                       onClick={async () => {
-                        const newDeptName = modalDeptSearchQuery.trim();
+                        const newDeptName = formatDepartamentoNombre(modalDeptSearchQuery.trim());
                         await handleCreateCatalogOrDeptInPlace(newDeptName, {
                           createDeptAndSelect: true,
                           addCatalogToSearch: false
