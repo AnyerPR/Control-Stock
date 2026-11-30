@@ -268,9 +268,6 @@ export default function ConfiguracionPanel({
           setTiposConsumoList(mergedTipos);
           saveLocalResponsables(mergedResp, activeFarmaciaId, false);
           saveLocalTiposConsumo(mergedTipos, activeFarmaciaId, false);
-          if (mergedResp.length > remoteResp.length || mergedTipos.length > remoteTipos.length) {
-            persistConsumosConfig(mergedResp, mergedTipos, activeFarmaciaId);
-          }
         }
       },
       () => {}
@@ -908,8 +905,12 @@ export default function ConfiguracionPanel({
       } catch {}
 
       if (!isLocalFileMode) {
-        const colRef = tenantCollection("departamentos");
-        await setDoc(doc(colRef, id), newDept, { merge: true });
+        try {
+          const colRef = tenantCollection("departamentos");
+          await setDoc(doc(colRef, id), newDept, { merge: true });
+        } catch (err) {
+          console.warn("Aviso guardando departamento en Firestore (respaldo local activo):", err);
+        }
       }
 
       setNewDeptName("");
@@ -957,8 +958,12 @@ export default function ConfiguracionPanel({
       } catch {}
 
       if (!isLocalFileMode) {
-        const docRef = tenantDoc("departamentos", editingDept.id);
-        await setDoc(docRef, { ...editingDept, nombre: formattedName }, { merge: true });
+        try {
+          const docRef = tenantDoc("departamentos", editingDept.id);
+          await setDoc(docRef, { ...editingDept, nombre: formattedName }, { merge: true });
+        } catch (err) {
+          console.warn("Aviso actualizando departamento en Firestore (respaldo local activo):", err);
+        }
       }
 
       setEditingDept(null);
@@ -985,8 +990,12 @@ export default function ConfiguracionPanel({
       } catch {}
 
       if (!isLocalFileMode) {
-        const docRef = tenantDoc("departamentos", dept.id);
-        await setDoc(docRef, { ...dept, activo: nextActive }, { merge: true });
+        try {
+          const docRef = tenantDoc("departamentos", dept.id);
+          await setDoc(docRef, { ...dept, activo: nextActive }, { merge: true });
+        } catch (err) {
+          console.warn("Aviso cambiando estado de departamento en Firestore (respaldo local activo):", err);
+        }
       }
       showToast(`Departamento "${dept.nombre}" ${nextActive ? "activado" : "desactivado"}.`);
     } catch (err) {

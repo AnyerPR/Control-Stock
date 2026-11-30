@@ -1095,7 +1095,46 @@ export default function App() {
       (err) => console.error("Error listening to institucion:", err)
     );
 
-    // 2. Sync Products
+    // 2. Sync Products (con respaldo sincronizado desde offline_productos cuando la cuota diaria de Firestore se alcanza)
+    const mergeProductsWithLocalOverrides = (remoteProds: Producto[]): Producto[] => {
+      try {
+        const rawLocal = localStorage.getItem("offline_productos");
+        if (!rawLocal) return remoteProds;
+        const localProds = JSON.parse(rawLocal);
+        if (!Array.isArray(localProds) || localProds.length === 0) return remoteProds;
+
+        const localByCode = new Map<string, Producto>();
+        for (const lp of localProds) {
+          if (lp && lp.codigo) localByCode.set(lp.codigo, lp);
+        }
+
+        return remoteProds.map((rp) => {
+          const lp = localByCode.get(rp.codigo);
+          if (lp && Number(lp.updatedAt || 0) > Number(rp.updatedAt || 0)) {
+            return lp;
+          }
+          return rp;
+        });
+      } catch {
+        return remoteProds;
+      }
+    };
+
+    const handleSyncLocalProductsEvent = () => {
+      try {
+        const rawLocal = localStorage.getItem("offline_productos");
+        if (rawLocal) {
+          const parsed = JSON.parse(rawLocal);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setProducts((prev) =>
+              prev.length > 0 ? mergeProductsWithLocalOverrides(prev) : parsed
+            );
+          }
+        }
+      } catch {}
+    };
+    window.addEventListener("offline_productos_update", handleSyncLocalProductsEvent);
+
     const unsubProducts = onSnapshot(
       tenantCollection("productos", activeFarmaciaId),
       async (snapshot) => {
@@ -1112,6 +1151,7 @@ export default function App() {
               await batch.commit();
             } catch (err) {
               console.error("Error seeding products database:", err);
+              setProducts(mergeProductsWithLocalOverrides(DEFAULT_PRODUCTS));
               setLoading(false);
             }
           } else {
@@ -1123,7 +1163,7 @@ export default function App() {
           snapshot.forEach((d) => {
             list.push(d.data() as Producto);
           });
-          setProducts(list);
+          setProducts(mergeProductsWithLocalOverrides(list));
           setLoading(false);
         }
       },
@@ -1139,7 +1179,7 @@ export default function App() {
     const unsubBlocks = userMods.includes("inventory")
       ? onSnapshot(
           tenantCollection("bloques", activeFarmaciaId),
-          async (snapshot) => {
+          (snapshot) => {
             const dbBlocks: Record<string, any> = {};
             snapshot.forEach((d) => {
               dbBlocks[d.id] = d.data();
@@ -1151,20 +1191,6 @@ export default function App() {
               updatedAt: dbBlocks[id]?.updatedAt || Date.now()
             }));
 
-            // Seed missing blocks to Firestore
-            const missing = BLOQUES.filter((id) => !dbBlocks[id]);
-            if (missing.length > 0) {
-              try {
-                const batch = writeBatch(db);
-                const colRef = tenantCollection("bloques", activeFarmaciaId);
-                missing.forEach((id) => {
-                  batch.set(doc(colRef, id), { id, items: [], updatedAt: Date.now() });
-                });
-                await batch.commit();
-              } catch (err) {
-                console.error("Error seeding empty blocks:", err);
-              }
-            }
             setBlocks(fullBlocks);
           },
           (err) => console.error("Error listening to bloques:", err)
@@ -1176,22 +1202,14 @@ export default function App() {
       tenantCollection("usuarios", activeFarmaciaId),
       async (snapshot) => {
         const list: Usuario[] = [];
-        const batchUpdates: Promise<void>[] = [];
 
         snapshot.forEach((d) => {
           const u = d.data() as Usuario;
           if (!u.departamento) {
             u.departamento = "Almacén y Suministro";
-            batchUpdates.push(
-              setDoc(tenantDoc("usuarios", d.id, activeFarmaciaId), { departamento: "Almacén y Suministro" }, { merge: true })
-            );
           }
           list.push(u);
         });
-
-        if (batchUpdates.length > 0) {
-          Promise.all(batchUpdates).catch((err) => console.error("Error updating existing users department:", err));
-        }
 
         // Auto-create default users ONLY in the principal hospital
         if (activeFarmaciaId === DEFAULT_FARMACIA_ID) {
@@ -1237,7 +1255,7 @@ export default function App() {
       (err) => console.error("Error listening to usuarios:", err)
     );
 
-    // 5. Sync Departments (con deduplicación estricta insensible a mayúsculas/minúsculas y acentos)
+    // 5. Sync Departments (con deduplicación estricta insensible a mayúsculas/minúsculas y acentos, sin bucles de escritura)
     const handleSyncLocalDeptsEvent = () => {
       const stored = localStorage.getItem("offline_departamentos");
       if (stored) {
@@ -1254,101 +1272,53 @@ export default function App() {
     const unsubDepts = onSnapshot(
       tenantCollection("departamentos", activeFarmaciaId),
       async (snapshot) => {
-        if (snapshot.empty) {
-          try {
-            const batch = writeBatch(db);
-            const colRef = tenantCollection("departamentos", activeFarmaciaId);
-            const defaultDepts =
-              activeFarmaciaId === DEFAULT_FARMACIA_ID
-                ? [
-                    "Farmacia",
-                    "Laboratorio",
-                    "Enfermería",
-                    "Administración",
-                    "Emergencia",
-                    "Almacén y Suministro",
-                    "Odontología",
-                    "Quirófano",
-                    "Urgencias",
-                    "Pediatría",
-                    "Gineco-Obstetricia",
-                    "Cirugía General",
-                    "Consulta Externa",
-                    "Farmacia Clínica"
-                  ]
-                : [
-                    "Almacén y Suministro",
-                    "Despacho / Mostrador",
-                    "Farmacia Clínica",
-                    "Administración"
-                  ];
-            const cleanDefaults = mergeDepartamentosSinDuplicados([], defaultDepts);
-            cleanDefaults.forEach((dept) => {
-              batch.set(doc(colRef, dept.id), dept);
-            });
-            await batch.commit();
-          } catch (err) {
-            console.error("Error seeding departments:", err);
-          }
-        } else {
-          const remoteList: Departamento[] = [];
-          snapshot.forEach((d) => {
-            const data = d.data() as Departamento;
-            remoteList.push({
-              ...data,
-              id: data.id || d.id
-            });
+        const remoteList: Departamento[] = [];
+        snapshot.forEach((d) => {
+          const data = d.data() as Departamento;
+          remoteList.push({
+            ...data,
+            id: d.id
           });
+        });
 
-          // Deduplicar documentos remotos de Firestore (por si existían duplicados con mayúscula/minúscula o IDs distintos)
-          const { deduplicated: deduplicatedRemote, duplicateIdsToRemove } =
-            deduplicateDepartamentosList(remoteList);
+        // Deduplicar documentos remotos de Firestore (por si existían duplicados con mayúscula/minúscula o IDs distintos)
+        const { deduplicated: deduplicatedRemote, duplicateIdsToRemove } =
+          deduplicateDepartamentosList(remoteList);
 
-          // Limpiar de Firestore cualquier documento duplicado sobrante
-          if (duplicateIdsToRemove.length > 0) {
-            for (const dupId of duplicateIdsToRemove) {
-              deleteDoc(tenantDoc("departamentos", dupId, activeFarmaciaId)).catch(() => {});
-            }
-          }
-
-          // Combinar también con departamentos locales o base requeridos sin duplicar jamás
-          let localStored: Departamento[] = [];
+        // Limpiar de Firestore cualquier documento duplicado sobrante una sola vez por sesión
+        const dedupSessionKey = `depts_dedup_done_${activeFarmaciaId}`;
+        if (
+          duplicateIdsToRemove.length > 0 &&
+          typeof sessionStorage !== "undefined" &&
+          !sessionStorage.getItem(dedupSessionKey)
+        ) {
           try {
-            const rawLocal = localStorage.getItem("offline_departamentos");
-            if (rawLocal) {
-              const parsed = JSON.parse(rawLocal);
-              if (Array.isArray(parsed)) localStored = parsed;
-            }
+            sessionStorage.setItem(dedupSessionKey, "1");
           } catch {}
-
-          const finalDepts = mergeDepartamentosSinDuplicados([
-            ...deduplicatedRemote,
-            ...localStored
-          ]);
-
-          setDepartamentos(finalDepts);
-          try {
-            localStorage.setItem("offline_departamentos", JSON.stringify(finalDepts));
-          } catch {}
-
-          // Asegurar que los departamentos creados desde Consumos o base estén guardados en la colección de Firestore para Configuración
-          const remoteTokens = new Set(deduplicatedRemote.map((d) => normalizeTextToken(d.nombre)));
-          for (const dept of finalDepts) {
-            const tok = normalizeTextToken(dept.nombre);
-            if (tok && !remoteTokens.has(tok)) {
-              const canonicalId = dept.id || getCanonicalDepartamentoId(dept.nombre);
-              setDoc(
-                tenantDoc("departamentos", canonicalId, activeFarmaciaId),
-                {
-                  ...dept,
-                  id: canonicalId,
-                  nombre: formatDepartamentoNombre(dept.nombre)
-                },
-                { merge: true }
-              ).catch(() => {});
-            }
+          for (const dupId of duplicateIdsToRemove) {
+            deleteDoc(tenantDoc("departamentos", dupId, activeFarmaciaId)).catch(() => {});
           }
         }
+
+        // Combinar también con departamentos locales o base requeridos sin duplicar jamás
+        let localStored: Departamento[] = [];
+        try {
+          const rawLocal = localStorage.getItem("offline_departamentos");
+          if (rawLocal) {
+            const parsed = JSON.parse(rawLocal);
+            if (Array.isArray(parsed)) localStored = parsed;
+          }
+        } catch {}
+
+        const finalDepts = mergeDepartamentosSinDuplicados([
+          ...deduplicatedRemote,
+          ...localStored
+        ]);
+
+        setDepartamentos(finalDepts);
+        try {
+          localStorage.setItem("offline_departamentos", JSON.stringify(finalDepts));
+        } catch {}
       },
       (err) => console.error("Error listening to departamentos:", err)
     );
@@ -1430,6 +1400,7 @@ export default function App() {
       unsubDepts();
       unsubCatalogos();
       unsubConceptos();
+      window.removeEventListener("offline_productos_update", handleSyncLocalProductsEvent);
       window.removeEventListener("offline_departamentos_update", handleSyncLocalDeptsEvent);
     };
   }, [activePeriod, authReady, isFirebaseAuthed, currentUser?.id, activeFarmaciaId]);

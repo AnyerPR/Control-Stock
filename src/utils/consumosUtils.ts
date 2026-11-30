@@ -652,6 +652,27 @@ export function loadLocalConsumos(sedeId?: string): RegistroConsumo[] {
   return [];
 }
 
+export function mergeConsumosLists(
+  primary: RegistroConsumo[] = [],
+  secondary: RegistroConsumo[] = []
+): RegistroConsumo[] {
+  const map = new Map<string, RegistroConsumo>();
+  for (const item of [...(primary || []), ...(secondary || [])]) {
+    if (!item || !item.id) continue;
+    const prev = map.get(item.id);
+    if (!prev) {
+      map.set(item.id, item);
+    } else {
+      const prevNotes = prev.historialCorrecciones?.length || 0;
+      const currNotes = item.historialCorrecciones?.length || 0;
+      if (currNotes >= prevNotes) {
+        map.set(item.id, item);
+      }
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+}
+
 export function saveLocalConsumos(list: RegistroConsumo[], sedeId?: string): RegistroConsumo[] {
   const tenant = (sedeId || getActiveFarmaciaId() || DEFAULT_FARMACIA_ID).trim();
   const sorted = [...list].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
@@ -659,7 +680,15 @@ export function saveLocalConsumos(list: RegistroConsumo[], sedeId?: string): Reg
     try {
       localStorage.setItem(getConsumosHistoryStorageKey(tenant), JSON.stringify(sorted));
       window.dispatchEvent(new Event("consumos_registros_updated"));
-    } catch {}
+    } catch {
+      try {
+        localStorage.setItem(
+          getConsumosHistoryStorageKey(tenant),
+          JSON.stringify(sorted.slice(0, 300))
+        );
+        window.dispatchEvent(new Event("consumos_registros_updated"));
+      } catch {}
+    }
   }
   return sorted;
 }
@@ -1596,14 +1625,23 @@ export async function registrarConsumoAtomico(params: {
     };
   } catch (err: any) {
     const errMsg = String(err?.message || "");
-    const isPermissionError =
+    const errLower = errMsg.toLowerCase();
+    const isFallbackEligibleError =
       err?.code === "permission-denied" ||
-      errMsg.includes("Missing or insufficient permissions");
+      err?.code === "resource-exhausted" ||
+      err?.code === "unavailable" ||
+      err?.code === "deadline-exceeded" ||
+      err?.code === "failed-precondition" ||
+      errMsg.includes("Missing or insufficient permissions") ||
+      errLower.includes("quota") ||
+      errLower.includes("cuota") ||
+      errLower.includes("resource-exhausted") ||
+      errLower.includes("exceeded");
 
-    if (isPermissionError) {
-      // Respaldo seguro en almacenamiento local si las reglas de Firestore de la sede aún no incluyen la ruta o sesión actual
+    if (isFallbackEligibleError) {
+      // Respaldo seguro en almacenamiento local si la cuota gratuita diaria de Firestore se agotó temporalmente o hay restricción de red/permisos
       console.warn(
-        "Permiso restringido en Firestore al registrar consumo; aplicando respaldo local sincronizado:",
+        "Cuota de Firestore o conexión temporalmente limitada al registrar consumo; aplicando respaldo local sincronizado:",
         errMsg
       );
       saveLocalConsumos(memResult.consumosActualizados, tenant);
@@ -1614,7 +1652,7 @@ export async function registrarConsumoAtomico(params: {
           const movList: Movimiento[] = rawMovs ? JSON.parse(rawMovs) : [];
           localStorage.setItem(
             "offline_movimientos",
-            JSON.stringify([...memResult.movimientosGenerados, ...movList])
+            JSON.stringify([...memResult.movimientosGenerados, ...movList].slice(0, 500))
           );
           window.dispatchEvent(new Event("offline_productos_update"));
           window.dispatchEvent(new Event("offline_movimientos_update"));

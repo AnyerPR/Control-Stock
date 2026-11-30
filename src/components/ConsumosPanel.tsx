@@ -27,6 +27,7 @@ import {
   loadLocalConsumos,
   loadLocalResponsables,
   loadLocalTiposConsumo,
+  mergeConsumosLists,
   mergeDepartamentosSinDuplicados,
   mergeResponsablesLists,
   mergeTiposConsumoLists,
@@ -245,17 +246,9 @@ export default function ConsumosPanel({
             setTiposConsumo(mergedTipos);
             saveLocalResponsables(mergedResp, activeSedeId, false);
             saveLocalTiposConsumo(mergedTipos, activeSedeId, false);
-
-            // Si en localStorage había responsables o subalternos nuevos que no estaban aún en Firestore, subirlos
-            if (
-              mergedResp.length > remoteResp.length ||
-              mergedTipos.length > remoteTipos.length
-            ) {
-              persistConsumosConfig(mergedResp, mergedTipos, activeSedeId);
-            }
           } else {
-            // Si aún no existe el documento en Firestore, subir la configuración local actual
-            persistConsumosConfig(localResp, localTipos, activeSedeId);
+            setResponsables(localResp);
+            setTiposConsumo(localTipos);
           }
         },
         (err) => console.warn("Aviso escuchando consumos_config:", err)
@@ -264,15 +257,19 @@ export default function ConsumosPanel({
       unsubConsumos = onSnapshot(
         tenantDoc("configuracion", "registro_consumos", activeSedeId),
         (snap) => {
+          const localConsumos = loadLocalConsumos(activeSedeId);
           if (snap.exists()) {
             const data = snap.data();
             if (Array.isArray(data.consumos)) {
-              const list = [...(data.consumos as RegistroConsumo[])].sort(
-                (a, b) => (b.timestamp || 0) - (a.timestamp || 0)
+              const mergedList = mergeConsumosLists(
+                data.consumos as RegistroConsumo[],
+                localConsumos
               );
-              setConsumos(list);
-              saveLocalConsumos(list, activeSedeId);
+              setConsumos(mergedList);
+              saveLocalConsumos(mergedList, activeSedeId);
             }
+          } else if (localConsumos.length > 0) {
+            setConsumos(localConsumos);
           }
         },
         (err) => console.warn("Aviso escuchando registro_consumos:", err)
