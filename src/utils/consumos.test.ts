@@ -719,5 +719,36 @@ test("11. Buscador inteligente de departamentos: coincidencias parciales, sin di
   );
 });
 
+test("12. Eliminación total de departamentos duplicados (mayúsculas/minúsculas, con o sin acentos, IDs distintos)", () => {
+  const dirtyList = [
+    { id: "dept-1", nombre: "emergencia", activo: true, createdAt: 1700000000000 },
+    { id: "dept-emergencia", nombre: "Emergencia", activo: true, createdAt: 1700000000100 },
+    { id: "dept-3", nombre: "EMERGENCIA", activo: true, createdAt: 1700000000200 },
+    { id: "dept-4", nombre: "enfermeria", activo: true, createdAt: 1700000000300 },
+    { id: "dept-5", nombre: "Enfermería", activo: true, createdAt: 1700000000400 },
+    { id: "dept-6", nombre: "rayos x", activo: true, createdAt: 1700000000500 },
+    { id: "dept-7", nombre: "Rayos X", activo: true, createdAt: 1700000000600 },
+    { id: "dept-8", nombre: "administracion", activo: true, createdAt: 1700000000700 }
+  ];
 
+  const merged = mergeDepartamentosSinDuplicados(
+    dirtyList,
+    ["emergencia", "Emergencia", "rayos x", "Rayos x", "Administración"]
+  );
 
+  const countByNorm = (norm: string) =>
+    merged.filter((d) => d.nombre.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "") === norm).length;
+
+  assert.equal(countByNorm("emergencia"), 1, "Emergencia no debe duplicarse aunque exista en minúscula y mayúscula");
+  assert.equal(countByNorm("enfermeria"), 1, "Enfermería no debe duplicarse aunque exista con y sin acento");
+  assert.equal(countByNorm("rayos x"), 1, "Rayos X no debe duplicarse aunque empiece con minúscula o mayúscula");
+  assert.equal(countByNorm("administracion"), 1, "Administración no debe duplicarse");
+
+  const emergencia = merged.find((d) => d.id === "dept-emergencia");
+  assert.ok(emergencia, "El ID canónico debe conservarse como dept-emergencia");
+  assert.equal(emergencia.nombre, "Emergencia", "El nombre debe conservar formato capitalizado limpio");
+
+  const rayosx = merged.find((d) => d.nombre === "Rayos X");
+  assert.ok(rayosx, "Debe conservar la versión con mayúscula inicial 'Rayos X'");
+  assert.equal(rayosx.id, "dept-7");
+});

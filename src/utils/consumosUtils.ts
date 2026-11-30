@@ -19,24 +19,137 @@ export const DEPARTAMENTOS_BASE_REQUERIDOS = [
   "Emergencia"
 ] as const;
 
+const CANONICAL_DEPARTAMENTO_NAMES: Record<string, string> = {
+  farmacia: "Farmacia",
+  laboratorio: "Laboratorio",
+  enfermeria: "Enfermería",
+  administracion: "Administración",
+  emergencia: "Emergencia",
+  "almacen y suministro": "Almacén y Suministro",
+  odontologia: "Odontología",
+  quirofano: "Quirófano",
+  urgencias: "Urgencias",
+  pediatria: "Pediatría",
+  "gineco-obstetricia": "Gineco-Obstetricia",
+  "cirugia general": "Cirugía General",
+  "consulta externa": "Consulta Externa",
+  "farmacia clinica": "Farmacia Clínica",
+  "despacho / mostrador": "Despacho / Mostrador"
+};
+
 export function normalizeTextToken(value: string | undefined | null): string {
   return String(value || "")
     .trim()
     .toLowerCase()
     .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "");
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ");
+}
+
+export function formatDepartamentoNombre(rawName: string | undefined | null): string {
+  const cleaned = String(rawName || "")
+    .trim()
+    .replace(/\s+/g, " ");
+  if (!cleaned) return "";
+  const token = normalizeTextToken(cleaned);
+  if (CANONICAL_DEPARTAMENTO_NAMES[token]) {
+    return CANONICAL_DEPARTAMENTO_NAMES[token];
+  }
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+export function getCanonicalDepartamentoId(rawName: string | undefined | null): string {
+  const token = normalizeTextToken(rawName);
+  const slug = token
+    .replace(/[^a-z0-9]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  return `dept-${slug || "general"}`;
+}
+
+function hasUpperCaseInitial(text: string): boolean {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return false;
+  return trimmed.charAt(0) === trimmed.charAt(0).toUpperCase() &&
+    trimmed.charAt(0) !== trimmed.charAt(0).toLowerCase();
+}
+
+function hasDiacritics(text: string): boolean {
+  return /[\u0300-\u036f]/.test(String(text || "").normalize("NFD"));
+}
+
+/**
+ * Deduplica una lista de departamentos eliminando cualquier duplicado aunque difiera
+ * en mayúsculas/minúsculas, acentos o espacios múltiples, y devuelve también los IDs
+ * duplicados sobrantes para poder limpiarlos de Firestore.
+ */
+export function deduplicateDepartamentosList(existing: Departamento[] = []): {
+  deduplicated: Departamento[];
+  duplicateIdsToRemove: string[];
+} {
+  const byToken = new Map<string, { dept: Departamento; score: number }>();
+  const duplicateIdsToRemove: string[] = [];
+
+  for (const item of existing || []) {
+    if (!item || !item.nombre) continue;
+    const token = normalizeTextToken(item.nombre);
+    if (!token) continue;
+
+    const canonicalId = getCanonicalDepartamentoId(token);
+    const itemScore =
+      (item.id === canonicalId ? 4 : 0) +
+      (hasDiacritics(item.nombre) ? 2 : 0) +
+      (hasUpperCaseInitial(item.nombre) ? 1 : 0);
+
+    const currentEntry = byToken.get(token);
+    if (!currentEntry) {
+      byToken.set(token, {
+        dept: {
+          ...item,
+          nombre: formatDepartamentoNombre(item.nombre)
+        },
+        score: itemScore
+      });
+      continue;
+    }
+
+    if (itemScore > currentEntry.score) {
+      if (currentEntry.dept.id && currentEntry.dept.id !== item.id) {
+        duplicateIdsToRemove.push(currentEntry.dept.id);
+      }
+      byToken.set(token, {
+        dept: {
+          ...item,
+          nombre: formatDepartamentoNombre(item.nombre),
+          activo: item.activo !== false && currentEntry.dept.activo !== false
+        },
+        score: itemScore
+      });
+    } else {
+      if (item.id && item.id !== currentEntry.dept.id) {
+        duplicateIdsToRemove.push(item.id);
+      }
+    }
+  }
+
+  const deduplicated = Array.from(byToken.values())
+    .map((entry) => entry.dept)
+    .sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+  return { deduplicated, duplicateIdsToRemove };
 }
 
 /**
  * Combina los departamentos existentes con los departamentos base requeridos
- * sin duplicar los que ya existan (comparación insensible a mayúsculas/acentos).
+ * eliminando cualquier duplicado tanto en la lista existente como en los candidatos
+ * (comparación insensible a mayúsculas, minúsculas y acentos).
  */
 export function mergeDepartamentosSinDuplicados(
   existing: Departamento[] = [],
   extraNames: string[] = []
 ): Departamento[] {
-  const result: Departamento[] = [...existing];
-  const seen = new Set<string>(existing.map((d) => normalizeTextToken(d.nombre)));
+  const { deduplicated } = deduplicateDepartamentosList(existing);
+  const result: Departamento[] = [...deduplicated];
+  const seen = new Set<string>(result.map((d) => normalizeTextToken(d.nombre)));
 
   const allCandidates = [...DEPARTAMENTOS_BASE_REQUERIDOS, ...extraNames];
   for (const baseName of allCandidates) {
@@ -44,8 +157,8 @@ export function mergeDepartamentosSinDuplicados(
     if (token && !seen.has(token)) {
       seen.add(token);
       result.push({
-        id: `dept-${token.replace(/[^a-z0-9]/g, "-")}`,
-        nombre: baseName,
+        id: getCanonicalDepartamentoId(baseName),
+        nombre: formatDepartamentoNombre(baseName),
         activo: true,
         createdAt: 1700000000000
       });

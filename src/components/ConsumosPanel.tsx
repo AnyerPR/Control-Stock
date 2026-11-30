@@ -20,6 +20,8 @@ import {
   calcularResumenPorDepartamento,
   ensureDefaultTiposConsumoPresent,
   ensureLicIrisAybarPresent,
+  formatDepartamentoNombre,
+  getCanonicalDepartamentoId,
   getPersonalPorDepartamento,
   getResponsablesTitularesPorDepartamento,
   loadLocalConsumos,
@@ -471,21 +473,22 @@ export default function ConsumosPanel({
 
       // 1. Si se solicitó desde el buscador de Departamento Destinatario *, crear/seleccionar el Departamento
       if (options.createDeptAndSelect) {
+        const formattedDeptName = formatDepartamentoNombre(name);
         const existingDept = departamentosDisponibles.find(
-          (d) => normalizeTextToken(d.nombre) === normalizeTextToken(name)
+          (d) => normalizeTextToken(d.nombre) === normalizeTextToken(formattedDeptName)
         );
         if (existingDept) {
           setSelectedDepartamento(existingDept.nombre);
         } else {
-          const deptId = `dept-${slug || "nuevo"}-${Date.now().toString(36)}`;
+          const deptId = getCanonicalDepartamentoId(formattedDeptName);
           const newDept: Departamento = {
             id: deptId,
-            nombre: name,
+            nombre: formattedDeptName,
             activo: true,
             createdAt: Date.now()
           };
 
-          setLocalCreatedDepts((prev) => [...prev, newDept]);
+          setLocalCreatedDepts((prev) => mergeDepartamentosSinDuplicados([...prev, newDept]));
           setSelectedDepartamento(newDept.nombre);
 
           if (typeof window !== "undefined" && window.localStorage) {
@@ -501,7 +504,7 @@ export default function ConsumosPanel({
 
           if (!isLocalFileMode) {
             try {
-              await setDoc(doc(tenantCollection("departamentos", activeSedeId), deptId), newDept);
+              await setDoc(doc(tenantCollection("departamentos", activeSedeId), deptId), newDept, { merge: true });
             } catch (err) {
               console.warn("Aviso guardando nuevo departamento en Firestore:", err);
             }

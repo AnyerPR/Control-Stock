@@ -28,6 +28,8 @@ import {
 import {
   ensureDefaultTiposConsumoPresent,
   ensureLicIrisAybarPresent,
+  formatDepartamentoNombre,
+  getCanonicalDepartamentoId,
   getResponsablesTitularesPorDepartamento,
   loadLocalResponsables,
   loadLocalTiposConsumo,
@@ -875,46 +877,47 @@ export default function ConfiguracionPanel({
 
   const handleCreateDept = async (e: React.FormEvent) => {
     e.preventDefault();
-    const name = newDeptName.trim();
-    if (!name) return;
+    const rawName = newDeptName.trim();
+    if (!rawName) return;
 
-    if (departamentos.some(d => d.nombre.toLowerCase() === name.toLowerCase())) {
-      alert("Ya existe un departamento con ese nombre.");
+    const normName = normalizeTextToken(rawName);
+    if (mergedDepartamentos.some((d) => normalizeTextToken(d.nombre) === normName)) {
+      playSound("negative");
+      showToast("Ya existe un departamento con ese nombre (no se permiten duplicados).");
       return;
     }
+
+    const formattedName = formatDepartamentoNombre(rawName);
+    const id = getCanonicalDepartamentoId(formattedName);
 
     setCreatingDept(true);
     playSound("action");
 
     try {
-      const id = `dept-${name.toLowerCase().replace(/[^a-z0-9]/g, "-")}-${Date.now().toString(36)}`;
       const newDept: Departamento = {
         id,
-        nombre: name,
+        nombre: formattedName,
         activo: true,
         createdAt: Date.now()
       };
 
-      if (isLocalFileMode) {
-        const stored = localStorage.getItem("offline_departamentos");
-        let list: Departamento[] = [];
-        if (stored) {
-          try { list = JSON.parse(stored); } catch (e) {}
-        }
-        list.push(newDept);
-        localStorage.setItem("offline_departamentos", JSON.stringify(list));
+      const nextList = mergeDepartamentosSinDuplicados([...mergedDepartamentos, newDept]);
+      try {
+        localStorage.setItem("offline_departamentos", JSON.stringify(nextList));
         window.dispatchEvent(new Event("offline_departamentos_update"));
-      } else {
+      } catch {}
+
+      if (!isLocalFileMode) {
         const colRef = tenantCollection("departamentos");
-        await setDoc(doc(colRef, id), newDept);
+        await setDoc(doc(colRef, id), newDept, { merge: true });
       }
 
       setNewDeptName("");
       playSound("positive");
-      showToast(`Departamento "${name}" creado con éxito.`);
+      showToast(`Departamento "${formattedName}" creado y registrado en Configuración.`);
     } catch (err) {
       console.error("Error creating department:", err);
-      alert("Error al crear el departamento.");
+      showToast("Error al crear el departamento.");
     } finally {
       setCreatingDept(false);
     }
@@ -923,30 +926,39 @@ export default function ConfiguracionPanel({
   const handleEditDeptSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingDept) return;
-    const name = editDeptName.trim();
-    if (!name) return;
+    const rawName = editDeptName.trim();
+    if (!rawName) return;
 
-    if (departamentos.some(d => d.id !== editingDept.id && d.nombre.toLowerCase() === name.toLowerCase())) {
-      alert("Ya existe otro departamento con ese nombre.");
+    const normName = normalizeTextToken(rawName);
+    if (
+      mergedDepartamentos.some(
+        (d) => d.id !== editingDept.id && normalizeTextToken(d.nombre) === normName
+      )
+    ) {
+      playSound("negative");
+      showToast("Ya existe otro departamento con ese nombre (no se permiten duplicados).");
       return;
     }
+
+    const formattedName = formatDepartamentoNombre(rawName);
 
     setUpdatingDept(true);
     playSound("action");
 
     try {
-      if (isLocalFileMode) {
-        const stored = localStorage.getItem("offline_departamentos");
-        let list: Departamento[] = [];
-        if (stored) {
-          try { list = JSON.parse(stored); } catch (e) {}
-        }
-        list = list.map(d => d.id === editingDept.id ? { ...d, nombre: name } : d);
-        localStorage.setItem("offline_departamentos", JSON.stringify(list));
+      const updatedList = mergeDepartamentosSinDuplicados(
+        mergedDepartamentos.map((d) =>
+          d.id === editingDept.id ? { ...d, nombre: formattedName } : d
+        )
+      );
+      try {
+        localStorage.setItem("offline_departamentos", JSON.stringify(updatedList));
         window.dispatchEvent(new Event("offline_departamentos_update"));
-      } else {
+      } catch {}
+
+      if (!isLocalFileMode) {
         const docRef = tenantDoc("departamentos", editingDept.id);
-        await updateDoc(docRef, { nombre: name });
+        await setDoc(docRef, { ...editingDept, nombre: formattedName }, { merge: true });
       }
 
       setEditingDept(null);
@@ -954,7 +966,7 @@ export default function ConfiguracionPanel({
       showToast("Nombre del departamento actualizado.");
     } catch (err) {
       console.error("Error editing department:", err);
-      alert("Error al actualizar el departamento.");
+      showToast("Error al actualizar el departamento.");
     } finally {
       setUpdatingDept(false);
     }
@@ -964,23 +976,22 @@ export default function ConfiguracionPanel({
     playSound("click");
     try {
       const nextActive = !dept.activo;
-      if (isLocalFileMode) {
-        const stored = localStorage.getItem("offline_departamentos");
-        let list: Departamento[] = [];
-        if (stored) {
-          try { list = JSON.parse(stored); } catch (e) {}
-        }
-        list = list.map(d => d.id === dept.id ? { ...d, activo: nextActive } : d);
-        localStorage.setItem("offline_departamentos", JSON.stringify(list));
+      const updatedList = mergedDepartamentos.map((d) =>
+        d.id === dept.id ? { ...d, activo: nextActive } : d
+      );
+      try {
+        localStorage.setItem("offline_departamentos", JSON.stringify(updatedList));
         window.dispatchEvent(new Event("offline_departamentos_update"));
-      } else {
+      } catch {}
+
+      if (!isLocalFileMode) {
         const docRef = tenantDoc("departamentos", dept.id);
-        await updateDoc(docRef, { activo: nextActive });
+        await setDoc(docRef, { ...dept, activo: nextActive }, { merge: true });
       }
       showToast(`Departamento "${dept.nombre}" ${nextActive ? "activado" : "desactivado"}.`);
     } catch (err) {
       console.error("Error toggling department state:", err);
-      alert("Error al cambiar el estado del departamento.");
+      showToast("Error al cambiar el estado del departamento.");
     }
   };
 
@@ -1926,7 +1937,7 @@ export default function ConfiguracionPanel({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 text-sm">
-                {departamentos.map((dept) => {
+                {mergedDepartamentos.map((dept) => {
                   const isEditing = editingDept?.id === dept.id;
                   return (
                     <tr key={dept.id} className="hover:bg-slate-50/50 bg-white transition">
@@ -1997,7 +2008,7 @@ export default function ConfiguracionPanel({
                     </tr>
                   );
                 })}
-                {departamentos.length === 0 && (
+                {mergedDepartamentos.length === 0 && (
                   <tr>
                     <td colSpan={3} className="px-4 py-8 text-center text-slate-400 font-medium">
                       No hay departamentos registrados.
