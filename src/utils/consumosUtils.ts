@@ -55,6 +55,72 @@ export function mergeDepartamentosSinDuplicados(
   return result.sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
 }
 
+/**
+ * Buscador inteligente de departamentos:
+ * - Insensible a acentos/diacríticos («Administración» == «Administracion»)
+ * - Insensible a mayúsculas y minúsculas
+ * - Coincidencias parciales con pocas letras, múltiples palabras o iniciales
+ * - Ordenado por relevancia (coincidencia exacta -> inicio de nombre -> inicio de palabra -> coincidencia parcial)
+ */
+export function buscarDepartamentosInteligente(
+  departamentos: Departamento[] = [],
+  query: string | undefined | null
+): Departamento[] {
+  const activeDepts = (departamentos || []).filter((d) => d && d.nombre && d.activo !== false);
+  const normQuery = normalizeTextToken(query).replace(/\s+/g, " ");
+  if (!normQuery) {
+    return [...activeDepts].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+  }
+
+  const queryTokens = normQuery.split(/[\s,.;/-]+/).filter(Boolean);
+
+  const scored: Array<{ dept: Departamento; score: number }> = [];
+
+  for (const dept of activeDepts) {
+    const normName = normalizeTextToken(dept.nombre).replace(/\s+/g, " ");
+    if (!normName) continue;
+
+    const nameWords = normName.split(/[\s,.;/-]+/).filter(Boolean);
+    const initials = nameWords.map((w) => w[0] || "").join("");
+
+    const matchesFullSubstring = normName.includes(normQuery);
+    const matchesAllTokens =
+      queryTokens.length > 0 && queryTokens.every((tok) => normName.includes(tok));
+    const matchesInitials = normQuery.length >= 2 && initials.includes(normQuery);
+
+    if (!matchesFullSubstring && !matchesAllTokens && !matchesInitials) {
+      continue;
+    }
+
+    let score = 10;
+    if (normName === normQuery) {
+      score = 100;
+    } else if (normName.startsWith(normQuery)) {
+      score = 85;
+    } else if (nameWords.some((w) => w.startsWith(normQuery))) {
+      score = 70;
+    } else if (
+      queryTokens.length > 0 &&
+      queryTokens.every((tok) => nameWords.some((w) => w.startsWith(tok)))
+    ) {
+      score = 55;
+    } else if (matchesFullSubstring) {
+      score = 40;
+    } else if (matchesAllTokens) {
+      score = 25;
+    }
+
+    scored.push({ dept, score });
+  }
+
+  return scored
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.dept.nombre.localeCompare(b.dept.nombre, "es");
+    })
+    .map((item) => item.dept);
+}
+
 export function getDefaultTiposConsumo(sedeId: string = DEFAULT_FARMACIA_ID): TipoConsumoConfig[] {
   return [
     {

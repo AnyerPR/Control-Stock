@@ -12,7 +12,8 @@ import {
   procesarConsumoEnMemoria,
   calcularResumenPorDepartamento,
   agregarNotaCorreccionConsumo,
-  mergeResponsablesLists
+  mergeResponsablesLists,
+  buscarDepartamentosInteligente
 } from "./consumosUtils";
 import { Producto, RegistroConsumo } from "../types";
 
@@ -683,5 +684,40 @@ test("10. Gestión de subalternos por departamento, relación con su responsable
   assert.equal(labPersonalAfterRemount[0].nombre, "Lic. Roberto Díaz");
   assert.equal(labPersonalAfterRemount[1].nombre, "Téc. Ana Marte");
 });
+
+test("11. Buscador inteligente de departamentos: coincidencias parciales, sin distinción de acentos ni mayúsculas", () => {
+  const departamentos = mergeDepartamentosSinDuplicados([
+    { id: "d1", nombre: "Administración", activo: true, createdAt: 1700000000000 },
+    { id: "d2", nombre: "Enfermería", activo: true, createdAt: 1700000000000 },
+    { id: "d3", nombre: "Almacén y Suministro", activo: true, createdAt: 1700000000000 },
+    { id: "d4", nombre: "Unidad de Cuidados Intensivos", activo: true, createdAt: 1700000000000 }
+  ]);
+
+  // 1. Sin acento ("Administracion" debe encontrar "Administración")
+  const resSinAcento = buscarDepartamentosInteligente(departamentos, "Administracion");
+  assert.equal(resSinAcento.length, 1);
+  assert.equal(resSinAcento[0].nombre, "Administración");
+
+  // 2. Solo algunas letras ("adm", "ADMI", "cion")
+  assert.equal(buscarDepartamentosInteligente(departamentos, "adm")[0]?.nombre, "Administración");
+  assert.equal(buscarDepartamentosInteligente(departamentos, "ADMI")[0]?.nombre, "Administración");
+  assert.equal(buscarDepartamentosInteligente(departamentos, "cion")[0]?.nombre, "Administración");
+
+  // 3. Enfermería sin acento y parcial ("enfermeria", "enf", "meria")
+  assert.equal(buscarDepartamentosInteligente(departamentos, "enfermeria")[0]?.nombre, "Enfermería");
+  assert.equal(buscarDepartamentosInteligente(departamentos, "enf")[0]?.nombre, "Enfermería");
+  assert.equal(buscarDepartamentosInteligente(departamentos, "meria")[0]?.nombre, "Enfermería");
+
+  // 4. Búsqueda multi-palabra parcial ("cuidados int", "almacen sum")
+  assert.equal(
+    buscarDepartamentosInteligente(departamentos, "cuidados int")[0]?.nombre,
+    "Unidad de Cuidados Intensivos"
+  );
+  assert.equal(
+    buscarDepartamentosInteligente(departamentos, "almacen sum")[0]?.nombre,
+    "Almacén y Suministro"
+  );
+});
+
 
 
