@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { doc, getDoc, setDoc, writeBatch } from "firebase/firestore";
-import { db, tenantCollection, tenantDoc } from "../firebase";
+import { db, tenantCollection, tenantDoc, getActiveFarmaciaId } from "../firebase";
+import { emitirNotificacionSistema } from "../utils/notificacionesUtils";
 import {
   Producto,
   Usuario,
@@ -1187,6 +1188,20 @@ export default function VentaPanel({
           ? `Comprobante ${nuevaFactura.ncf || nuevaFactura.numeroFactura} generado en PDF y abierto en WhatsApp.`
           : `Comprobante ${nuevaFactura.ncf || nuevaFactura.numeroFactura} (${nuevaFactura.concepto}) emitido con éxito.`
       );
+
+      const isCreditSale = nuevaFactura.formaPagoDGII === "04" || nuevaFactura.condicionPagoECF === 2;
+      emitirNotificacionSistema({
+        sedeId: currentUser?.farmaciaId || getActiveFarmaciaId(),
+        tipoEvento: isCreditSale ? "cuentas_por_cobrar" : "nuevo_pago_recibido",
+        titulo: isCreditSale
+          ? `Cuenta por Cobrar: ${nuevaFactura.ncf || nuevaFactura.numeroFactura}`
+          : `Pago Recibido: ${nuevaFactura.ncf || nuevaFactura.numeroFactura}`,
+        mensaje: `Comprobante ${nuevaFactura.ncf || nuevaFactura.numeroFactura} (${nuevaFactura.concepto}) emitido a ${nuevaFactura.clienteNombre || "Consumidor Final"} por RD$ ${nuevaFactura.totalMonto.toFixed(2)}.`,
+        moduloOrigen: "Ventas",
+        targetTab: "venta",
+        targetRecordId: nuevaFactura.id,
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error al emitir factura:", err);
       alert("Ocurrió un error al registrar el comprobante fiscal.");
@@ -1330,6 +1345,18 @@ export default function VentaPanel({
           annullingFactura.ncf || annullingFactura.numeroFactura
         } anulado y registrado en el Formato 608.`
       );
+
+      emitirNotificacionSistema({
+        sedeId: currentUser?.farmaciaId || getActiveFarmaciaId(),
+        tipoEvento: "diferencias_caja",
+        titulo: `Anulación de Comprobante (608): ${annullingFactura.ncf || annullingFactura.numeroFactura}`,
+        mensaje: `El comprobante ${annullingFactura.ncf || annullingFactura.numeroFactura} por RD$ ${annullingFactura.totalMonto.toFixed(2)} fue anulado por ${currentUser.nombre}. Motivo: ${descTexto}.`,
+        prioridad: "alta",
+        moduloOrigen: "Ventas / DGII",
+        targetTab: "venta",
+        targetRecordId: annullingFactura.id,
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error anulando comprobante:", err);
       alert("No se pudo completar la anulación del comprobante.");

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'farmacia-stock-v7';
+const CACHE_NAME = 'farmacia-stock-v8';
 const APP_SHELL_RELATIVE = [
   './',
   './index.html',
@@ -52,6 +52,124 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function buildNotificationOptions(payload) {
+  const iconUrl = getScopeUrl('./pwa-192x192.png');
+  const badgeUrl = getScopeUrl('./favicon.png');
+  const tag = payload.tag || payload.id || `notif-${Date.now()}`;
+  return {
+    body: payload.body || payload.mensaje || 'Nueva actualización en Control de Stock',
+    icon: payload.icon || iconUrl,
+    badge: payload.badge || badgeUrl,
+    tag,
+    renotify: false,
+    requireInteraction: Boolean(payload.requireInteraction),
+    vibrate: [180, 80, 180],
+    timestamp: payload.timestamp || Date.now(),
+    data: {
+      notificationId: payload.id || payload.notificationId || '',
+      targetTab: payload.targetTab || 'notificaciones',
+      targetRecordId: payload.targetRecordId || '',
+      targetRecordCodigo: payload.targetRecordCodigo || '',
+      targetProductCode: payload.targetProductCode || '',
+      targetFilter: payload.targetFilter || '',
+      categoria: payload.categoria || '',
+      tipoEvento: payload.tipoEvento || '',
+      url: payload.url || getScopeUrl('./')
+    },
+    actions: [
+      {
+        action: 'open',
+        title: 'Ver registro'
+      },
+      {
+        action: 'dismiss',
+        title: 'Cerrar'
+      }
+    ]
+  };
+}
+
+self.addEventListener('push', (event) => {
+  let payload = {
+    title: 'Control de Stock',
+    body: 'Tienes una nueva notificación en el sistema.',
+    targetTab: 'notificaciones'
+  };
+
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        payload = {
+          ...payload,
+          ...parsed,
+          title: parsed.title || parsed.titulo || payload.title,
+          body: parsed.body || parsed.mensaje || payload.body
+        };
+      }
+    } catch {
+      try {
+        payload.body = event.data.text();
+      } catch {}
+    }
+  }
+
+  const options = buildNotificationOptions(payload);
+  event.waitUntil(self.registration.showNotification(payload.title, options));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  const notification = event.notification;
+  const action = event.action;
+  const data = (notification && notification.data) || {};
+  notification.close();
+
+  if (action === 'dismiss') {
+    return;
+  }
+
+  const targetTab = data.targetTab || 'notificaciones';
+  const targetRecordId = data.targetRecordId || '';
+  const targetProductCode = data.targetProductCode || '';
+  const targetFilter = data.targetFilter || '';
+  const notificationId = data.notificationId || '';
+
+  const baseAppUrl = getScopeUrl('./');
+  const deepLinkUrl = new URL(baseAppUrl);
+  deepLinkUrl.searchParams.set('notifTab', targetTab);
+  if (targetRecordId) deepLinkUrl.searchParams.set('notifRecord', targetRecordId);
+  if (targetProductCode) deepLinkUrl.searchParams.set('notifProduct', targetProductCode);
+  if (targetFilter) deepLinkUrl.searchParams.set('notifFilter', targetFilter);
+  if (notificationId) deepLinkUrl.searchParams.set('notifId', notificationId);
+
+  event.waitUntil(
+    self.clients
+      .matchAll({ type: 'window', includeUncontrolled: true })
+      .then((clientList) => {
+        for (const client of clientList) {
+          if (client && 'focus' in client) {
+            client.postMessage({
+              type: 'NOTIFICATION_CLICK',
+              payload: {
+                notificationId,
+                targetTab,
+                targetRecordId,
+                targetRecordCodigo: data.targetRecordCodigo || '',
+                targetProductCode,
+                targetFilter
+              }
+            });
+            return client.focus();
+          }
+        }
+        if (self.clients.openWindow) {
+          return self.clients.openWindow(deepLinkUrl.href);
+        }
+        return null;
+      })
+  );
+});
+
 self.addEventListener('message', (event) => {
   if (!event.data) return;
   if (event.data.type === 'SKIP_WAITING') {
@@ -61,6 +179,12 @@ self.addEventListener('message', (event) => {
     event.waitUntil(
       caches.keys().then((names) => Promise.all(names.map((n) => caches.delete(n))))
     );
+  }
+  if (event.data.type === 'SHOW_LOCAL_PUSH' && event.data.payload) {
+    const p = event.data.payload;
+    const title = p.title || p.titulo || 'Control de Stock';
+    const options = buildNotificationOptions(p);
+    event.waitUntil(self.registration.showNotification(title, options));
   }
 });
 

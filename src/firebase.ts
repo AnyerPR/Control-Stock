@@ -370,6 +370,18 @@ service cloud.firestore {
       allow read, write: if belongsToPrincipal();
     }
 
+    match /notificaciones/{docId} {
+      allow read, write: if belongsToPrincipal();
+    }
+
+    match /preferencias_notificaciones/{docId} {
+      allow read, write: if belongsToPrincipal();
+    }
+
+    match /dispositivos_push/{docId} {
+      allow read, write: if belongsToPrincipal();
+    }
+
     // 2. Multi-Farmacia (Datos aislados por cliente comercial en /farmacias/{farmaciaId})
     match /farmacias/{farmaciaId} {
       allow get: if true;

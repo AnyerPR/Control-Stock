@@ -582,6 +582,7 @@ export const ALL_SYSTEM_MODULES = [
   "carga_masiva",
   "solicitudes",
   "historial",
+  "notificaciones",
   "usuarios",
   "configuracion"
 ] as const;
@@ -589,9 +590,10 @@ export const ALL_SYSTEM_MODULES = [
 export function getEnabledModules(user: Usuario | null | undefined): string[] {
   if (!user) return [];
   if (user.modulos && Array.isArray(user.modulos)) {
-    // Respetar estrictamente los módulos asignados al usuario, garantizando que el Administrador tenga acceso a Cumplimiento DGII, Consumos y Validación
+    // Respetar estrictamente los módulos asignados al usuario, garantizando que cada usuario tenga acceso a su centro y configuración de Notificaciones
     const assigned = [...user.modulos.filter(Boolean)];
     if (!assigned.includes("validacion")) assigned.push("validacion");
+    if (!assigned.includes("notificaciones")) assigned.push("notificaciones");
     if (user.rol === "Administrador") {
       if (!assigned.includes("dgii")) assigned.push("dgii");
       if (!assigned.includes("consumos")) assigned.push("consumos");
@@ -600,16 +602,16 @@ export function getEnabledModules(user: Usuario | null | undefined): string[] {
   }
   if (user.rol === "Administrador") {
     if (user.usuario?.toLowerCase() === "anyer") {
-      return ["inventory", "validacion", "consumos", "venta", "dgii", "carga_masiva", "solicitudes", "historial", "usuarios", "configuracion"];
+      return ["inventory", "validacion", "consumos", "venta", "dgii", "carga_masiva", "solicitudes", "historial", "notificaciones", "usuarios", "configuracion"];
     }
-    return ["inventory", "validacion", "consumos", "dgii", "carga_masiva", "solicitudes", "historial", "usuarios", "configuracion"];
+    return ["inventory", "validacion", "consumos", "dgii", "carga_masiva", "solicitudes", "historial", "notificaciones", "usuarios", "configuracion"];
   }
-  return ["validacion", "consumos", "solicitudes", "historial"];
+  return ["validacion", "consumos", "solicitudes", "historial", "notificaciones"];
 }
 
 export function isModuleAuthorized(user: Usuario | null | undefined, moduleId: string): boolean {
   if (!user) return false;
-  if (moduleId === "dashboard") return true;
+  if (moduleId === "dashboard" || moduleId === "notificaciones") return true;
   const enabled = getEnabledModules(user);
   return enabled.includes(moduleId);
 }
@@ -619,7 +621,7 @@ export function getModulePermission(
   moduleId: string
 ): NivelPermisoModulo {
   if (!user) return "visualizar";
-  if (moduleId === "dashboard") return "editar";
+  if (moduleId === "dashboard" || moduleId === "notificaciones") return "editar";
   const explicit = user.permisosModulos?.[moduleId];
   if (explicit === "visualizar" || explicit === "editar") {
     return explicit;
@@ -684,6 +686,9 @@ export function resolveModuleFromSlug(rawSlug: string | null | undefined): strin
     pedidos: "solicitudes",
     historial: "historial",
     movimientos: "historial",
+    notificaciones: "notificaciones",
+    alertas: "notificaciones",
+    push: "notificaciones",
     usuarios: "usuarios",
     personal: "usuarios",
     configuracion: "configuracion",
@@ -1286,4 +1291,173 @@ export interface HistorialOperacionValidacion {
   detalles?: string;
 }
 
+// ============================================================================
+// TIPOS Y MODELOS DEL SISTEMA INTEGRAL DE NOTIFICACIONES PUSH Y PREFERENCIAS
+// ============================================================================
 
+export type CategoriaNotificacionId =
+  | "ordenes_pedidos"
+  | "movimientos_operaciones"
+  | "inventario"
+  | "administrativas"
+  | "financieras";
+
+export type TipoEventoNotificacionId =
+  // A. Órdenes y pedidos
+  | "nueva_orden_recibida"
+  | "nuevo_pedido_recibido"
+  | "orden_confirmada"
+  | "orden_rechazada"
+  | "orden_cancelada"
+  | "orden_modificada"
+  | "orden_pendiente_aprobacion"
+  | "orden_completada"
+  | "orden_entregada"
+  | "orden_atrasada"
+  | "cambio_estado_orden"
+  | "asignacion_orden_empleado"
+  | "orden_asignada_otro_usuario"
+  // B. Movimientos y operaciones
+  | "nuevo_movimiento_registrado"
+  | "entrada_inventario"
+  | "salida_inventario"
+  | "transferencia_productos"
+  | "ajustes_inventario"
+  | "modificaciones_registros"
+  | "operaciones_realizadas"
+  | "cambios_importantes_transacciones"
+  | "movimientos_pendientes_aprobacion"
+  | "movimientos_rechazados"
+  | "movimientos_completados"
+  // C. Inventario
+  | "producto_existencia_baja"
+  | "producto_agotado"
+  | "producto_nuevamente_disponible"
+  | "nueva_entrada_productos"
+  | "vencimiento_proximo_productos"
+  | "diferencias_inventario"
+  | "cambios_precios"
+  | "cambios_productos"
+  // D. Administrativas
+  | "nuevo_usuario_registrado"
+  | "usuario_desactivado"
+  | "nuevo_empleado_agregado"
+  | "cambios_permisos"
+  | "modificaciones_configuracion"
+  | "actividad_importante_usuarios"
+  | "nuevos_registros"
+  | "alertas_sistema"
+  // E. Financieras
+  | "nuevo_pago_recibido"
+  | "pago_pendiente"
+  | "pago_rechazado"
+  | "pago_confirmado"
+  | "deudas_pendientes"
+  | "cuentas_por_cobrar"
+  | "cuentas_por_pagar"
+  | "movimientos_financieros"
+  | "cierres_caja"
+  | "diferencias_caja";
+
+export type SystemModuleId = (typeof ALL_SYSTEM_MODULES)[number];
+export type User = Usuario;
+
+export interface CanalesNotificacionConfig {
+  inApp: boolean; // Notificación dentro de la aplicación
+  pushMobile: boolean; // Notificación Push en dispositivos móviles (Android / iPhone / iPad)
+  pushDesktop: boolean; // Notificación Push en computadoras (Windows / macOS / Linux)
+}
+
+export interface EventoPreferenciaConfig {
+  enabled: boolean;
+  canales: CanalesNotificacionConfig;
+}
+
+export interface CategoriaPreferenciaConfig {
+  enabled: boolean;
+  canales: CanalesNotificacionConfig;
+}
+
+export interface PreferenciasNotificacionUsuario {
+  userId: string;
+  sedeId: string;
+  globalEnabled: boolean;
+  sonidoHabilitado: boolean;
+  categorias: Record<CategoriaNotificacionId, CategoriaPreferenciaConfig>;
+  eventos: Record<TipoEventoNotificacionId, EventoPreferenciaConfig>;
+  updatedAt: number;
+}
+
+export type TipoDispositivoPush = "mobile" | "desktop";
+
+export interface DispositivoPushRegistrado {
+  id: string;
+  userId: string;
+  userNombre: string;
+  sedeId: string;
+  deviceType: TipoDispositivoPush;
+  platform: string; // Android, iPhone (iOS), iPad (iPadOS), Windows, macOS, Linux
+  browser: string; // Chrome, Safari, Edge, Firefox
+  deviceLabel: string;
+  permissionState: NotificationPermission | "unsupported";
+  endpoint: string;
+  keys?: {
+    p256dh: string;
+    auth: string;
+  };
+  active: boolean;
+  createdAt: number;
+  lastActiveAt: number;
+  userAgent?: string;
+}
+
+export interface NotificacionSistema {
+  id: string;
+  sedeId: string;
+  categoria: CategoriaNotificacionId;
+  tipoEvento: TipoEventoNotificacionId;
+  titulo: string;
+  mensaje: string;
+  fechaHora: string; // ISO string
+  timestamp: number;
+  prioridad: "baja" | "normal" | "alta" | "critica";
+  usuarioOrigenId?: string;
+  usuarioOrigenNombre?: string;
+  moduloOrigen: string;
+  // Navegación directa al hacer clic
+  targetTab?: SystemModuleId | string;
+  targetRecordId?: string;
+  targetProductCode?: string;
+  targetFilter?: string;
+  // Control de permisos y visibilidad
+  departamentoDestino?: string;
+  restringirADepartamento?: boolean;
+  usuariosDestinoIds?: string[];
+  soloAdmin?: boolean;
+  requiereModulo?: SystemModuleId | string;
+  // Estado de lectura y eliminación por usuario
+  leidaPor: string[]; // IDs de usuarios que ya la marcaron como leída
+  eliminadaPor: string[]; // IDs de usuarios que la eliminaron de su bandeja
+  fingerprint?: string;
+}
+
+export interface ResultadoEnvioPushLog {
+  id: string;
+  notificacionId: string;
+  tipoEvento: TipoEventoNotificacionId;
+  categoria: CategoriaNotificacionId;
+  titulo: string;
+  timestamp: number;
+  totalDispositivosEvaluados: number;
+  enviadosExitosos: number;
+  omitidosPorPreferencia: number;
+  omitidosPorPermisoRol: number;
+  suscripcionesInvalidasEliminadas: number;
+  detalles?: Array<{
+    deviceId: string;
+    userId: string;
+    deviceLabel: string;
+    estado: "enviado" | "omitido_preferencia" | "omitido_permiso" | "error_red" | "suscripcion_invalida";
+    motivo?: string;
+  }>;
+}

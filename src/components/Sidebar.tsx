@@ -18,7 +18,8 @@ import {
   ShoppingCart,
   ShieldCheck,
   PackageMinus,
-  FileCheck2
+  FileCheck2,
+  Bell
 } from "lucide-react";
 import { Usuario, APP_VERSION } from "../types";
 import { APP_ICON_PATH, PWAInstallButton } from "./PWAInstallButton";
@@ -54,6 +55,7 @@ interface SidebarProps {
   farmaciaSubtitulo?: string;
   farmaciaLogo?: string;
   activeCatalogName?: string;
+  unreadNotificationsCount?: number;
 }
 
 function Sidebar({
@@ -77,7 +79,8 @@ function Sidebar({
   farmaciaNombre = "Control de Stock",
   farmaciaSubtitulo = "Suministros Hospitalarios",
   farmaciaLogo,
-  activeCatalogName
+  activeCatalogName,
+  unreadNotificationsCount = 0
 }: SidebarProps) {
   // Construir elementos de navegación según permisos activos
   const navItems: NavigationItem[] = [
@@ -166,6 +169,20 @@ function Sidebar({
       label: "Historial Movs",
       icon: History,
       sublabel: "Kardex y Auditoría"
+    });
+  }
+
+  if (enabledModules.includes("notificaciones")) {
+    navItems.push({
+      id: "notificaciones",
+      label: "Notificaciones",
+      icon: Bell,
+      sublabel: "Alertas Push y Preferencias",
+      badge: unreadNotificationsCount > 0 ? unreadNotificationsCount : "Push",
+      badgeColor:
+        unreadNotificationsCount > 0
+          ? "bg-rose-500 text-white border-rose-400"
+          : "bg-indigo-500/20 text-indigo-200 border-indigo-400/30"
     });
   }
 

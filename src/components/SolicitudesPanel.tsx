@@ -38,6 +38,8 @@ import {
   validarRelacionResponsableDepartamento
 } from "../utils/consumosUtils";
 import { playSound } from "../utils/audio";
+import { emitirNotificacionSistema } from "../utils/notificacionesUtils";
+import { TipoEventoNotificacionId } from "../types";
 import { loadDraft, saveDraft } from "../utils/draftPersistence";
 import { logSystemEvent } from "../utils/chatHelper";
 import { isLotExpiredWithStock } from "../utils/inventoryStatus";
@@ -936,6 +938,33 @@ export default function SolicitudesPanel({ currentUser, activePeriod, showToast,
       await addDoc(histCol, histData);
 
       logSystemEvent(`🆕 **Nueva Solicitud**: Se creó la solicitud **${numeroSolicitud}** de **${effectiveDept}** (Responsable: **${consumoPatchForSol.responsableNombre}**) por **${currentUser.nombre}** (Prioridad: ${priority}).`);
+
+      emitirNotificacionSistema({
+        sedeId: getActiveFarmaciaId(),
+        tipoEvento: "nueva_orden_recibida",
+        titulo: `Nueva Orden Recibida: ${numeroSolicitud}`,
+        mensaje: `El departamento ${effectiveDept} registró la solicitud ${numeroSolicitud} (${dedupedItems.length} renglones • Responsable: ${consumoPatchForSol.responsableNombre}).`,
+        prioridad: priority === "Alta" ? "alta" : "normal",
+        moduloOrigen: "Órdenes / Solicitudes",
+        targetTab: "solicitudes",
+        targetRecordId: docRef.id,
+        departamentoDestino: effectiveDept,
+        currentUser
+      }).catch(() => {});
+
+      emitirNotificacionSistema({
+        sedeId: getActiveFarmaciaId(),
+        tipoEvento: "orden_pendiente_aprobacion",
+        titulo: `Orden Pendiente de Aprobación: ${numeroSolicitud}`,
+        mensaje: `${numeroSolicitud} (${effectiveDept}) espera revisión y autorización.`,
+        prioridad: priority === "Alta" ? "alta" : "normal",
+        moduloOrigen: "Órdenes / Solicitudes",
+        targetTab: "solicitudes",
+        targetRecordId: docRef.id,
+        departamentoDestino: effectiveDept,
+        soloAdmin: true,
+        currentUser
+      }).catch(() => {});
 
       setDescription("");
       setObservations("");
@@ -1970,6 +1999,34 @@ export default function SolicitudesPanel({ currentUser, activePeriod, showToast,
       
       logSystemEvent(`🚚 **Actualización de Orden**: La orden **${selectedSolicitud.numeroSolicitud}** del departamento **${selectedSolicitud.departamento}** ha sido actualizada por **${currentUser.nombre}**. Nuevo estado: **${newStatus}**.`);
 
+      const mappedEventStatus: TipoEventoNotificacionId =
+        newStatus === "Aprobada"
+          ? "orden_confirmada"
+          : newStatus === "Rechazada"
+          ? "orden_rechazada"
+          : newStatus === "Cancelada"
+          ? "orden_cancelada"
+          : newStatus === "Entregada"
+          ? "orden_entregada"
+          : newStatus === "Completada"
+          ? "orden_completada"
+          : newStatus === "Parcialmente entregada"
+          ? "orden_modificada"
+          : "cambio_estado_orden";
+
+      emitirNotificacionSistema({
+        sedeId: getActiveFarmaciaId(),
+        tipoEvento: mappedEventStatus,
+        titulo: `Orden ${selectedSolicitud.numeroSolicitud} — ${newStatus}`,
+        mensaje: `La orden ${selectedSolicitud.numeroSolicitud} del departamento ${selectedSolicitud.departamento} cambió a estado «${newStatus}» por ${currentUser.nombre}.`,
+        prioridad: newStatus === "Rechazada" || newStatus === "Cancelada" ? "alta" : "normal",
+        moduloOrigen: "Órdenes / Solicitudes",
+        targetTab: "solicitudes",
+        targetRecordId: selectedSolicitud.id,
+        departamentoDestino: selectedSolicitud.departamento,
+        currentUser
+      }).catch(() => {});
+
       let consumoLinkedMsg = "";
       if (shouldDeductStock && validItemsToDeduct.length > 0) {
         const regConsumo = await registerConsumoFromDeliveredSolicitud(
@@ -2224,6 +2281,32 @@ export default function SolicitudesPanel({ currentUser, activePeriod, showToast,
       await addDoc(histCol, histData);
       
       logSystemEvent(`📢 **Actualización de Solicitud**: La solicitud **${sol.numeroSolicitud}** de **${sol.departamento}** ${accionTexto}.`);
+
+      const directMappedEvent: TipoEventoNotificacionId =
+        nextStatus === "Aprobada"
+          ? "orden_confirmada"
+          : nextStatus === "Rechazada"
+          ? "orden_rechazada"
+          : nextStatus === "Cancelada"
+          ? "orden_cancelada"
+          : nextStatus === "Entregada"
+          ? "orden_entregada"
+          : nextStatus === "Completada"
+          ? "orden_completada"
+          : "cambio_estado_orden";
+
+      emitirNotificacionSistema({
+        sedeId: getActiveFarmaciaId(),
+        tipoEvento: directMappedEvent,
+        titulo: `Orden ${sol.numeroSolicitud}: ${nextStatus}`,
+        mensaje: `La solicitud ${sol.numeroSolicitud} (${sol.departamento}) ${accionTexto}.`,
+        prioridad: nextStatus === "Rechazada" || nextStatus === "Cancelada" ? "alta" : "normal",
+        moduloOrigen: "Órdenes / Solicitudes",
+        targetTab: "solicitudes",
+        targetRecordId: sol.id,
+        departamentoDestino: sol.departamento,
+        currentUser
+      }).catch(() => {});
 
       let directConsumoMsg = "";
       if (nextStatus === "Entregada") {

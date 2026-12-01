@@ -13,6 +13,7 @@ import {
   matchesCatalog
 } from "../types";
 import { DEFAULT_FARMACIA_ID, getActiveFarmaciaId, tenantCollection, tenantDoc } from "../firebase";
+import { emitirNotificacionSistema } from "../utils/notificacionesUtils";
 import { doc, onSnapshot, setDoc } from "firebase/firestore";
 import {
   agregarNotaCorreccionConsumo,
@@ -1125,6 +1126,16 @@ export default function ConsumosPanel({
       showToast(
         `${res.responsable.esSubalterno ? "Subalterno" : "Responsable"} "${res.responsable.nombre}" registrado y asociado a ${canonicalDeptAssigned}.`
       );
+      emitirNotificacionSistema({
+        sedeId: activeSedeId,
+        tipoEvento: "nuevo_empleado_agregado",
+        titulo: `Nuevo ${res.responsable.esSubalterno ? "Subalterno" : "Responsable"} Registrado`,
+        mensaje: `Se registró a ${res.responsable.nombre} en el departamento ${canonicalDeptAssigned}.`,
+        moduloOrigen: "Consumos",
+        targetTab: "consumos",
+        departamentoDestino: canonicalDeptAssigned,
+        currentUser
+      }).catch(() => {});
     } catch (err: any) {
       playSound("negative");
       showToast(err?.message || "Error al guardar el responsable.");
@@ -1236,6 +1247,16 @@ export default function ConsumosPanel({
       showToast(
         `${res.responsable.esSubalterno ? "Subalterno" : "Responsable"} "${res.responsable.nombre}" creado y seleccionado para ${res.responsable.departamentoNombre}.`
       );
+      emitirNotificacionSistema({
+        sedeId: activeSedeId,
+        tipoEvento: "nuevo_empleado_agregado",
+        titulo: `Nuevo ${res.responsable.esSubalterno ? "Subalterno" : "Responsable"} Agregado`,
+        mensaje: `Se registró a ${res.responsable.nombre} asociado al departamento ${res.responsable.departamentoNombre}.`,
+        moduloOrigen: "Consumos",
+        targetTab: "consumos",
+        departamentoDestino: res.responsable.departamentoNombre,
+        currentUser
+      }).catch(() => {});
     } catch (err: any) {
       playSound("negative");
       showToast(err?.message || "Error al guardar el responsable.");
@@ -1482,6 +1503,18 @@ export default function ConsumosPanel({
       showToast(
         `Consumo ${res.consumo.numeroOperacion} confirmado para ${res.consumo.departamentoNombre}. Módulo reiniciado para un nuevo consumo.`
       );
+
+      emitirNotificacionSistema({
+        sedeId: activeSedeId,
+        tipoEvento: "salida_inventario",
+        titulo: `Salida por Consumo: ${res.consumo.numeroOperacion}`,
+        mensaje: `Despacho confirmado para ${res.consumo.departamentoNombre} (Responsable: ${res.consumo.responsableNombre} • ${res.consumo.totalProductos} prod. / ${res.consumo.totalUnidades} und.).`,
+        moduloOrigen: "Consumos",
+        targetTab: "consumos",
+        targetRecordId: res.consumo.id,
+        departamentoDestino: res.consumo.departamentoNombre,
+        currentUser
+      }).catch(() => {});
     } finally {
       submitLockRef.current = false;
       setSubmittingConsumo(false);

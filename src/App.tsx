@@ -28,7 +28,9 @@ import {
   isModuleViewOnly,
   resolveModuleFromSlug,
   matchesCatalog,
-  APP_VERSION
+  APP_VERSION,
+  NotificacionSistema,
+  PreferenciasNotificacionUsuario
 } from "./types";
 import { playSound, setMuteState } from "./utils/audio";
 import { loadDraft, saveDraft } from "./utils/draftPersistence";
@@ -53,6 +55,16 @@ import ValidacionPanel from "./components/ValidacionPanel";
 import ProductPhotosEditor from "./components/ProductPhotosEditor";
 import ImageLightbox from "./components/ImageLightbox";
 import Sidebar from "./components/Sidebar";
+import { NotificacionesPanel } from "./components/NotificacionesPanel";
+import {
+  createDefaultPreferenciasUsuario,
+  emitirNotificacionSistema,
+  loadLocalNotificationsStream,
+  loadUserNotificationPreferences,
+  marcarNotificacionLeida,
+  saveLocalNotificationsStream,
+  shouldUserReceiveNotification
+} from "./utils/notificacionesUtils";
 import {
   deduplicateDepartamentosList,
   formatDepartamentoNombre,
@@ -119,7 +131,8 @@ import {
   Receipt,
   Menu,
   ShieldCheck,
-  Eye
+  Eye,
+  Bell
 } from "lucide-react";
 
 // Filtros del catálogo
@@ -505,6 +518,103 @@ export default function App() {
   const [showNameSuggestions, setShowNameSuggestions] = useState(false);
   const nameSuggestionsRef = useRef<HTMLDivElement>(null);
 
+  // Estado centralizado del Sistema de Notificaciones en Tiempo Real y Preferencias de Usuario
+  const [notifications, setNotifications] = useState<NotificacionSistema[]>(() =>
+    loadLocalNotificationsStream(activeFarmaciaId)
+  );
+  const [userPreferences, setUserPreferences] = useState<PreferenciasNotificacionUsuario>(() =>
+    createDefaultPreferenciasUsuario(currentUser?.id || "anon", activeFarmaciaId)
+  );
+  const inventoryAlertCacheRef = useRef<Set<string>>(new Set());
+
+  // Cargar preferencias individuales cuando cambia el usuario o la sede
+  useEffect(() => {
+    if (!currentUser) return;
+    let mounted = true;
+    loadUserNotificationPreferences(currentUser.id, activeFarmaciaId).then((prefs) => {
+      if (mounted) setUserPreferences(prefs);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [currentUser?.id, activeFarmaciaId]);
+
+  // Suscripción en tiempo real a notificaciones de la sede (Firestore + eventos locales)
+  useEffect(() => {
+    setNotifications(loadLocalNotificationsStream(activeFarmaciaId));
+
+    const handleLocalStreamEvent = (ev: Event) => {
+      const customEv = ev as CustomEvent<{ sedeId: string; items: NotificacionSistema[] }>;
+      if (customEv.detail?.sedeId === activeFarmaciaId && Array.isArray(customEv.detail.items)) {
+        setNotifications(customEv.detail.items);
+      }
+    };
+    window.addEventListener("notificacion_stream_updated", handleLocalStreamEvent);
+
+    let unsubFirestore: (() => void) | undefined;
+    try {
+      const streamRef = tenantDoc("configuracion", "notificaciones_stream", activeFarmaciaId);
+      unsubFirestore = onSnapshot(
+        streamRef,
+        (snap) => {
+          if (snap.exists()) {
+            const remoteItems = snap.data()?.items;
+            if (Array.isArray(remoteItems)) {
+              setNotifications((prev) => {
+                const map = new Map<string, NotificacionSistema>();
+                for (const item of [...remoteItems, ...prev]) {
+                  if (item && item.id) {
+                    const existing = map.get(item.id);
+                    if (!existing) {
+                      map.set(item.id, item);
+                    } else {
+                      map.set(item.id, {
+                        ...existing,
+                        ...item,
+                        leidaPor: Array.from(
+                          new Set([...(existing.leidaPor || []), ...(item.leidaPor || [])])
+                        ),
+                        eliminadaPor: Array.from(
+                          new Set([...(existing.eliminadaPor || []), ...(item.eliminadaPor || [])])
+                        )
+                      });
+                    }
+                  }
+                }
+                const merged = Array.from(map.values())
+                  .sort((a, b) => b.timestamp - a.timestamp)
+                  .slice(0, 220);
+                try {
+                  localStorage.setItem(
+                    `notificaciones_stream_v1_${activeFarmaciaId}`,
+                    JSON.stringify(merged)
+                  );
+                } catch {}
+                return merged;
+              });
+            }
+          }
+        },
+        () => {}
+      );
+    } catch {}
+
+    return () => {
+      window.removeEventListener("notificacion_stream_updated", handleLocalStreamEvent);
+      if (unsubFirestore) unsubFirestore();
+    };
+  }, [activeFarmaciaId]);
+
+  // Contador en tiempo real de notificaciones no leídas para el usuario actual
+  const unreadNotificationsCount = useMemo(() => {
+    if (!currentUser) return 0;
+    return notifications.filter(
+      (n) =>
+        shouldUserReceiveNotification(currentUser, userPreferences, n, "inApp") &&
+        (!Array.isArray(n.leidaPor) || !n.leidaPor.includes(currentUser.id))
+    ).length;
+  }, [notifications, currentUser, userPreferences]);
+
   // Click outside export menu / name suggestions to close them
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -555,6 +665,225 @@ export default function App() {
       setShowOrder(false);
     });
   };
+
+  // Navegación directa al hacer clic en una notificación (In-App o Push del Service Worker)
+  const handleNavigateFromNotification = (notif: Partial<NotificacionSistema>) => {
+    if (!currentUser) return;
+    if (notif.id) {
+      marcarNotificacionLeida(
+        notif.id,
+        currentUser.id,
+        activeFarmaciaId,
+        notifications,
+        setNotifications
+      );
+    }
+
+    const rawTarget = String(notif.targetTab || "notificaciones").trim();
+    const resolvedTab = resolveModuleFromSlug(rawTarget) || rawTarget;
+    const enabled = getEnabledModules(currentUser);
+    const finalTab = enabled.includes(resolvedTab) ? resolvedTab : "notificaciones";
+
+    navigateToTab(finalTab);
+
+    if (notif.targetFilter && finalTab === "inventory") {
+      setCatalogFilter(notif.targetFilter);
+    }
+    if (notif.targetProductCode && finalTab === "inventory") {
+      const targetProd = products.find((p) => p.codigo === notif.targetProductCode);
+      if (targetProd) {
+        if (targetProd.catalogId && targetProd.catalogId !== activeCatalogId) {
+          setActiveCatalogId(targetProd.catalogId);
+        }
+        window.setTimeout(() => {
+          handleOpenDetails(targetProd.codigo);
+        }, 120);
+      } else {
+        setSearchTerm(notif.targetProductCode);
+      }
+    }
+  };
+
+  // Escuchar clics desde notificaciones Push nativas (Service Worker y parámetros URL)
+  useEffect(() => {
+    if (!currentUser || typeof window === "undefined") return;
+
+    const params = new URLSearchParams(window.location.search);
+    const notifTab = params.get("notifTab");
+    const notifProduct = params.get("notifProduct");
+    const notifRecord = params.get("notifRecord");
+    const notifId = params.get("notifId");
+
+    if (notifTab || notifProduct || notifId) {
+      handleNavigateFromNotification({
+        id: notifId || undefined,
+        targetTab: notifTab || "notificaciones",
+        targetProductCode: notifProduct || undefined,
+        targetRecordId: notifRecord || undefined
+      });
+      try {
+        const cleanUrl = window.location.pathname;
+        window.history.replaceState(null, "", cleanUrl);
+      } catch {}
+    }
+
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === "NOTIFICATION_CLICK" && event.data?.payload) {
+        const p = event.data.payload;
+        handleNavigateFromNotification({
+          id: p.notificationId,
+          targetTab: p.targetTab || "notificaciones",
+          targetRecordId: p.targetRecordId,
+          targetProductCode: p.targetProductCode,
+          targetFilter: p.targetFilter
+        });
+      }
+    };
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.addEventListener("message", handleSwMessage);
+    }
+    return () => {
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.removeEventListener("message", handleSwMessage);
+      }
+    };
+  }, [currentUser?.id, products.length]);
+
+  // Monitoreo automático de salud de inventario (agotados, stock bajo, vencimientos y diferencias)
+  useEffect(() => {
+    if (!currentUser || products.length === 0) return;
+
+    const nowMs = Date.now();
+    const soonThresholdMs = nowMs + 60 * 24 * 60 * 60 * 1000; // 60 días
+    let agotadosCount = 0;
+    let bajosCount = 0;
+    let porVencerCount = 0;
+    let diferenciasCount = 0;
+    let sampleAgotado: Producto | null = null;
+    let sampleBajo: Producto | null = null;
+    let sampleVencer: Producto | null = null;
+    let sampleDiferencia: Producto | null = null;
+
+    for (const prod of products) {
+      const lotes = Array.isArray(prod.lotes) ? prod.lotes : [];
+      const totalSys = lotes.reduce((acc, l) => acc + Number(l.cantidad || 0), 0);
+      const totalFis = lotes.reduce((acc, l) => acc + Number(l.cantidadF ?? l.cantidad ?? 0), 0);
+
+      if (totalSys <= 0) {
+        agotadosCount++;
+        if (!sampleAgotado) sampleAgotado = prod;
+      } else if (totalSys <= 5) {
+        bajosCount++;
+        if (!sampleBajo) sampleBajo = prod;
+      }
+
+      if (totalSys !== totalFis) {
+        diferenciasCount++;
+        if (!sampleDiferencia) sampleDiferencia = prod;
+      }
+
+      const hasExpiring = lotes.some((l) => {
+        if (Number(l.cantidad || 0) <= 0 || !l.fechaVencimiento) return false;
+        const expMs = new Date(`${l.fechaVencimiento}T00:00:00`).getTime();
+        return !isNaN(expMs) && expMs <= soonThresholdMs;
+      });
+      if (hasExpiring) {
+        porVencerCount++;
+        if (!sampleVencer) sampleVencer = prod;
+      }
+    }
+
+    const todayKey = new Date().toISOString().slice(0, 10);
+
+    if (agotadosCount > 0 && sampleAgotado) {
+      const fp = `${activeFarmaciaId}::agotados::${todayKey}::${agotadosCount}`;
+      if (!inventoryAlertCacheRef.current.has(fp)) {
+        inventoryAlertCacheRef.current.add(fp);
+        emitirNotificacionSistema({
+          sedeId: activeFarmaciaId,
+          tipoEvento: "producto_agotado",
+          titulo: `Productos Agotados en Inventario (${agotadosCount})`,
+          mensaje: `Se detectaron ${agotadosCount} producto(s) sin existencias disponibles (ej. ${sampleAgotado.nombre}).`,
+          prioridad: "critica",
+          moduloOrigen: "Suministros",
+          targetTab: "inventory",
+          targetFilter: "sinStock",
+          targetProductCode: sampleAgotado.codigo,
+          fingerprint: fp,
+          dedupWindowMs: 60000,
+          currentUser,
+          registeredUsers: users
+        }).catch(() => {});
+      }
+    }
+
+    if (bajosCount > 0 && sampleBajo) {
+      const fp = `${activeFarmaciaId}::bajos::${todayKey}::${bajosCount}`;
+      if (!inventoryAlertCacheRef.current.has(fp)) {
+        inventoryAlertCacheRef.current.add(fp);
+        emitirNotificacionSistema({
+          sedeId: activeFarmaciaId,
+          tipoEvento: "producto_existencia_baja",
+          titulo: `Alerta de Existencia Baja (${bajosCount} productos)`,
+          mensaje: `${bajosCount} suministro(s) presentan nivel crítico de stock (<= 5 und.), incluyendo ${sampleBajo.nombre}.`,
+          prioridad: "alta",
+          moduloOrigen: "Suministros",
+          targetTab: "inventory",
+          targetFilter: "bajo",
+          targetProductCode: sampleBajo.codigo,
+          fingerprint: fp,
+          dedupWindowMs: 60000,
+          currentUser,
+          registeredUsers: users
+        }).catch(() => {});
+      }
+    }
+
+    if (porVencerCount > 0 && sampleVencer) {
+      const fp = `${activeFarmaciaId}::vencer::${todayKey}::${porVencerCount}`;
+      if (!inventoryAlertCacheRef.current.has(fp)) {
+        inventoryAlertCacheRef.current.add(fp);
+        emitirNotificacionSistema({
+          sedeId: activeFarmaciaId,
+          tipoEvento: "vencimiento_proximo_productos",
+          titulo: `Vencimiento Próximo o Vencidos (${porVencerCount} productos)`,
+          mensaje: `Hay ${porVencerCount} producto(s) con lotes vencidos o próximos a vencer (ej. ${sampleVencer.nombre}).`,
+          prioridad: "critica",
+          moduloOrigen: "Suministros",
+          targetTab: "inventory",
+          targetFilter: "proximo",
+          targetProductCode: sampleVencer.codigo,
+          fingerprint: fp,
+          dedupWindowMs: 60000,
+          currentUser,
+          registeredUsers: users
+        }).catch(() => {});
+      }
+    }
+
+    if (diferenciasCount > 0 && sampleDiferencia) {
+      const fp = `${activeFarmaciaId}::diferencias::${todayKey}::${diferenciasCount}`;
+      if (!inventoryAlertCacheRef.current.has(fp)) {
+        inventoryAlertCacheRef.current.add(fp);
+        emitirNotificacionSistema({
+          sedeId: activeFarmaciaId,
+          tipoEvento: "diferencias_inventario",
+          titulo: `Diferencias Físicas Detectadas (${diferenciasCount})`,
+          mensaje: `Se encontraron discrepancias entre stock físico y sistema en ${diferenciasCount} producto(s) (ej. ${sampleDiferencia.nombre}).`,
+          prioridad: "alta",
+          moduloOrigen: "Suministros / Validación",
+          targetTab: "inventory",
+          targetFilter: "fisico",
+          targetProductCode: sampleDiferencia.codigo,
+          fingerprint: fp,
+          dedupWindowMs: 60000,
+          currentUser,
+          registeredUsers: users
+        }).catch(() => {});
+      }
+    }
+  }, [products, currentUser?.id, activeFarmaciaId]);
 
   // Auto-redirect to first enabled module (or verify URL route permissions) upon login or permission update
   useEffect(() => {
@@ -1887,6 +2216,19 @@ export default function App() {
       }
       playSound("positive");
       showToast(`Usuario "${data.usuario}" registrado con éxito.`);
+
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "nuevo_usuario_registrado",
+        titulo: `Nuevo Usuario Registrado: ${data.nombre}`,
+        mensaje: `Se creó la cuenta @${data.usuario} con rol ${data.rol} en el departamento ${data.departamento}.`,
+        moduloOrigen: "Personal (Usuarios)",
+        targetTab: "usuarios",
+        targetRecordId: newUser.id,
+        soloAdmin: true,
+        currentUser,
+        registeredUsers: [...users, newUser]
+      }).catch(() => {});
     } catch (err) {
       console.error(err);
       alert("Error al registrar el usuario.");
@@ -1900,6 +2242,7 @@ export default function App() {
     }
     const isLocalFileMode = typeof window !== "undefined" && window.location.protocol === "file:";
     try {
+      const targetPrev = users.find((u) => u.id === id);
       if (isLocalFileMode) {
         setUsers(prev => prev.map(u => u.id === id ? { ...u, ...data, updatedAt: Date.now() } : u));
       } else {
@@ -1907,6 +2250,34 @@ export default function App() {
       }
       playSound("positive");
       showToast("Usuario actualizado con éxito.");
+
+      if (data.estado === "Inactivo" && targetPrev?.estado !== "Inactivo") {
+        emitirNotificacionSistema({
+          sedeId: activeFarmaciaId,
+          tipoEvento: "usuario_desactivado",
+          titulo: `Usuario Desactivado: ${data.nombre || targetPrev?.nombre || id}`,
+          mensaje: `La cuenta de ${data.nombre || targetPrev?.nombre || id} fue marcada como Inactiva por ${currentUser?.nombre}.`,
+          moduloOrigen: "Personal (Usuarios)",
+          targetTab: "usuarios",
+          targetRecordId: id,
+          soloAdmin: true,
+          currentUser,
+          registeredUsers: users
+        }).catch(() => {});
+      } else {
+        emitirNotificacionSistema({
+          sedeId: activeFarmaciaId,
+          tipoEvento: "cambios_permisos",
+          titulo: `Actualización de Permisos: ${data.nombre || targetPrev?.nombre || id}`,
+          mensaje: `Se actualizaron los módulos habilitados, permisos o perfil del usuario ${data.nombre || targetPrev?.nombre || id}.`,
+          moduloOrigen: "Personal (Usuarios)",
+          targetTab: "usuarios",
+          targetRecordId: id,
+          usuariosDestinoIds: [id],
+          currentUser,
+          registeredUsers: users
+        }).catch(() => {});
+      }
     } catch (err) {
       console.error(err);
       alert("Error al actualizar el usuario.");
@@ -1945,6 +2316,7 @@ export default function App() {
     }
     const isLocalFileMode = typeof window !== "undefined" && window.location.protocol === "file:";
     try {
+      const deletedTarget = users.find((u) => u.id === id);
       if (isLocalFileMode) {
         setUsers(prev => prev.filter(u => u.id !== id));
       } else {
@@ -1952,6 +2324,18 @@ export default function App() {
       }
       playSound("negative");
       showToast("Usuario eliminado del sistema.");
+
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "usuario_desactivado",
+        titulo: `Usuario Eliminado: ${deletedTarget?.nombre || id}`,
+        mensaje: `El usuario ${deletedTarget?.nombre || id} fue retirado del sistema por ${currentUser?.nombre}.`,
+        moduloOrigen: "Personal (Usuarios)",
+        targetTab: "usuarios",
+        soloAdmin: true,
+        currentUser,
+        registeredUsers: users
+      }).catch(() => {});
     } catch (err) {
       console.error(err);
       alert("Error al eliminar el usuario.");
@@ -2248,6 +2632,17 @@ export default function App() {
         logSystemEvent(`📦 **Ajuste de Inventario**: ${sourceProduct.nombre}, lote ${adjustmentMovement.lote}, cantidad ajustada ${adjustmentMovement.cantidad} por ${currentUser.nombre}.`);
         playSound("positive");
         showToast(`Lote ${adjustmentMovement.lote} ajustado y guardado. Se registró el movimiento de inventario.`);
+        emitirNotificacionSistema({
+          sedeId: activeFarmaciaId,
+          tipoEvento: "ajustes_inventario",
+          titulo: `Ajuste de Inventario: ${sourceProduct.nombre}`,
+          mensaje: `Se aplicó un ajuste en el lote ${adjustmentMovement.lote} (${adjustmentMovement.cantidad} und.) por ${currentUser.nombre}.`,
+          moduloOrigen: "Suministros",
+          targetTab: "inventory",
+          targetProductCode: sourceProduct.codigo,
+          currentUser,
+          registeredUsers: users
+        }).catch(() => {});
       } else {
         playSound("positive");
         showToast(checked ? "Lote ajustado y guardado correctamente." : "Marca «Ajustado» retirada.");
@@ -2389,6 +2784,27 @@ export default function App() {
       setSelectedProductCode(null);
       playSound("positive");
       showToast("Los cambios del suministro se han guardado con éxito.");
+
+      const priceChanged = editLotes.some((l) => {
+        const orig = prod.lotes.find((ol) => ol.id === l.id);
+        return orig && Number(orig.precio || 0) !== Number(l.precio || 0);
+      });
+
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: priceChanged ? "cambios_precios" : adjustments.length > 0 ? "ajustes_inventario" : "cambios_productos",
+        titulo: priceChanged
+          ? `Cambio de Precio: ${updatedProduct.nombre}`
+          : adjustments.length > 0
+          ? `Ajuste de Existencias: ${updatedProduct.nombre}`
+          : `Producto Actualizado: ${updatedProduct.nombre}`,
+        mensaje: `El suministro ${updatedProduct.nombre} (${updatedProduct.codigo}) fue actualizado por ${currentUser?.nombre || "Sistema"}.`,
+        moduloOrigen: "Suministros",
+        targetTab: "inventory",
+        targetProductCode: updatedProduct.codigo,
+        currentUser,
+        registeredUsers: users
+      }).catch(() => {});
     } catch (error) {
       console.error("Error guardando los cambios del suministro:", error);
       playSound("negative");
@@ -2886,6 +3302,31 @@ export default function App() {
           ? `Entrada confirmada (${count} prod.) y vinculada al Formato 606 (${cleanNcfCompra}).`
           : `Entrada confirmada: ${count} producto(s) registrados bajo la factura ${cleanInvoiceNum}.`
       );
+
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "entrada_inventario",
+        titulo: `Entrada de Inventario — Factura ${cleanInvoiceNum}`,
+        mensaje: `Se ingresaron ${count} producto(s) al inventario${cleanSupplier ? ` del suplidor ${cleanSupplier}` : ""} por ${currentUser?.nombre || "Sistema"}.`,
+        moduloOrigen: "Suministros",
+        targetTab: "inventory",
+        targetProductCode: pendingEntryItems[0]?.codigo,
+        currentUser,
+        registeredUsers: users
+      }).catch(() => {});
+
+      if (shouldRegister606) {
+        emitirNotificacionSistema({
+          sedeId: activeFarmaciaId,
+          tipoEvento: "cuentas_por_pagar",
+          titulo: `Compra Fiscal 606 Registrada: ${cleanNcfCompra}`,
+          mensaje: `Factura ${cleanInvoiceNum} (${cleanSupplier || cleanRncSuplidor}) vinculada al Formato 606 por RD$ ${totalMontoBienes.toFixed(2)}.`,
+          moduloOrigen: "Cumplimiento DGII",
+          targetTab: "dgii",
+          currentUser,
+          registeredUsers: users
+        }).catch(() => {});
+      }
     } catch (err) {
       console.error("Error confirming invoice entry:", err);
       alert("Ocurrió un error al confirmar la entrada de productos.");
@@ -3232,6 +3673,18 @@ export default function App() {
       setShowOrder(false);
       playSound("positive");
       showToast(`Pedido completado e inventario actualizado${consumoOpMsg}.`);
+
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "orden_completada",
+        titulo: `Pedido de Almacén Despachado`,
+        mensaje: `Se completó el despacho de pedido${consumoMeta ? ` para ${consumoMeta.departamentoNombre} (Responsable: ${consumoMeta.responsable.nombre})` : ""} por ${currentUser?.nombre || "Sistema"}.`,
+        moduloOrigen: "Pedido de Almacén",
+        targetTab: consumoMeta ? "consumos" : "historial",
+        departamentoDestino: consumoMeta?.departamentoNombre,
+        currentUser,
+        registeredUsers: users
+      }).catch(() => {});
     } catch (err: any) {
       console.error("Error completing order:", err);
       playSound("negative");
@@ -3470,6 +3923,7 @@ export default function App() {
             farmaciaSubtitulo={farmaciaMeta.subtitulo || "Suministros Hospitalarios"}
             farmaciaLogo={farmaciaMeta.logoUrl}
             activeCatalogName={catalogos.find((c) => c.id === activeCatalogId)?.nombre || "Catálogo Principal"}
+            unreadNotificationsCount={unreadNotificationsCount}
           />
 
           {/* 2. Área Principal de Contenido */}
@@ -3554,6 +4008,24 @@ export default function App() {
                   <p className="text-[11px] sm:text-xs font-extrabold leading-tight text-white truncate max-w-[120px] sm:max-w-none">{currentUser.nombre}</p>
                   <p className="text-[9px] sm:text-[10px] font-bold text-teal-200 uppercase tracking-wider mt-0.5">{currentUser.rol}</p>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigateToTab("notificaciones");
+                    playSound("click");
+                  }}
+                  className="relative flex items-center gap-1.5 bg-white/15 hover:bg-white/25 text-white active:scale-95 transition rounded-xl px-2.5 py-2 sm:px-3 sm:py-2 text-xs font-extrabold border border-white/20 cursor-pointer shrink-0"
+                  title="Centro de Notificaciones Push y Preferencias"
+                >
+                  <Bell className="w-4 h-4 text-teal-200" />
+                  <span className="hidden sm:inline">Alertas</span>
+                  {unreadNotificationsCount > 0 && (
+                    <span className="px-1.5 py-0.2 text-[10px] font-black rounded-full bg-rose-500 text-white shadow-xs">
+                      {unreadNotificationsCount}
+                    </span>
+                  )}
+                </button>
 
                 <PWAInstallButton variant="header" />
 
@@ -3873,6 +4345,20 @@ export default function App() {
                 onProductsUpdated={(updated) => setProducts(updated)}
                 showToast={showToast}
                 sedeNombre={farmaciaMeta.subtitulo || farmaciaMeta.nombre}
+              />
+            )}
+
+            {activeTab === "notificaciones" && (
+              <NotificacionesPanel
+                currentUser={currentUser}
+                sedeId={activeFarmaciaId}
+                registeredUsers={users}
+                notifications={notifications}
+                userPreferences={userPreferences}
+                onUpdateNotifications={setNotifications}
+                onUpdatePreferences={setUserPreferences}
+                onNavigateToRelatedRecord={handleNavigateFromNotification}
+                readOnly={isModuleViewOnly(currentUser, "notificaciones")}
               />
             )}
 

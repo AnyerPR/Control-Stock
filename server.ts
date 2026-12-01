@@ -7,12 +7,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SignedXml } from "xml-crypto";
 import { GoogleGenAI, Type } from "@google/genai";
+import * as webpush from "web-push";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const VAULT_DIR = path.join(__dirname, ".dgii-certs");
 const VAULT_KEY_FILE = path.join(VAULT_DIR, ".vault-key");
+const VAPID_VAULT_FILE = path.join(VAULT_DIR, "vapid-keys.enc.json");
+const PUSH_STORE_VAULT_FILE = path.join(VAULT_DIR, "push-store.enc.json");
 
 // Almacén seguro en memoria del servidor por farmacia/tenant (nunca se expone la llave privada al cliente)
 const certificateStore = new Map<string, any>();
@@ -20,6 +23,13 @@ const certificateStore = new Map<string, any>();
 const activeSeeds = new Map<string, { valor: string; expiresAt: number }>();
 // Registro de comprobantes e-CF y aprobaciones comerciales recibidas en endpoints receptores
 const recepcionesStore = new Map<string, any[]>();
+
+// Almacén de notificaciones Push (Dispositivos, Preferencias de Usuario, Logs de Envío y Deduplicación)
+const pushDevicesStore = new Map<string, any[]>(); // key: tenantId -> DispositivoPushRegistrado[]
+const pushPreferencesStore = new Map<string, any>(); // key: `${tenantId}::${userId}` -> PreferenciasNotificacionUsuario
+const pushDeliveryLogsStore = new Map<string, any[]>(); // key: tenantId -> ResultadoEnvioPushLog[]
+const pushDedupCache = new Map<string, number>(); // key: `${tenantId}::${fingerprint}` -> timestampMs
+let activeVapidKeys: { publicKey: string; privateKey: string; subject: string } | null = null;
 
 function ensureVaultKey(): Buffer {
   const envSecret = process.env.DGII_VAULT_SECRET;
@@ -84,7 +94,7 @@ function loadEncryptedVaultOnStartup(): void {
     const key = ensureVaultKey();
     const files = fs.readdirSync(VAULT_DIR);
     for (const file of files) {
-      if (!file.endsWith(".enc.json")) continue;
+      if (!file.endsWith(".enc.json") || file === "vapid-keys.enc.json" || file === "push-store.enc.json") continue;
       const tenant = file.replace(/\.enc\.json$/, "");
       try {
         const raw = JSON.parse(fs.readFileSync(path.join(VAULT_DIR, file), "utf8"));
@@ -104,6 +114,129 @@ function loadEncryptedVaultOnStartup(): void {
         }
       } catch {
         // Ignorar archivo corrupto o clave distinta
+      }
+    }
+  } catch {}
+}
+
+function encryptJsonPayload(data: unknown): string {
+  const key = ensureVaultKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const plaintext = Buffer.from(JSON.stringify(data), "utf8");
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return JSON.stringify({
+    v: 1,
+    iv: iv.toString("base64"),
+    tag: tag.toString("base64"),
+    data: encrypted.toString("base64")
+  });
+}
+
+function decryptJsonPayload<T>(rawContent: string): T | null {
+  try {
+    const raw = JSON.parse(rawContent);
+    const key = ensureVaultKey();
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(raw.iv, "base64"));
+    decipher.setAuthTag(Buffer.from(raw.tag, "base64"));
+    const dec = Buffer.concat([
+      decipher.update(Buffer.from(raw.data, "base64")),
+      decipher.final()
+    ]);
+    return JSON.parse(dec.toString("utf8")) as T;
+  } catch {
+    return null;
+  }
+}
+
+function ensureVapidKeys(): { publicKey: string; privateKey: string; subject: string } {
+  if (activeVapidKeys) return activeVapidKeys;
+
+  const envPub = (process.env.VAPID_PUBLIC_KEY || "").trim();
+  const envPriv = (process.env.VAPID_PRIVATE_KEY || "").trim();
+  const subject = (process.env.VAPID_SUBJECT || "mailto:soporte@controlstock.app").trim();
+
+  if (envPub && envPriv) {
+    activeVapidKeys = { publicKey: envPub, privateKey: envPriv, subject };
+    webpush.setVapidDetails(subject, envPub, envPriv);
+    return activeVapidKeys;
+  }
+
+  if (fs.existsSync(VAPID_VAULT_FILE)) {
+    const loaded = decryptJsonPayload<{ publicKey: string; privateKey: string; subject?: string }>(
+      fs.readFileSync(VAPID_VAULT_FILE, "utf8")
+    );
+    if (loaded?.publicKey && loaded?.privateKey) {
+      activeVapidKeys = {
+        publicKey: loaded.publicKey,
+        privateKey: loaded.privateKey,
+        subject: loaded.subject || subject
+      };
+      webpush.setVapidDetails(activeVapidKeys.subject, activeVapidKeys.publicKey, activeVapidKeys.privateKey);
+      return activeVapidKeys;
+    }
+  }
+
+  const generated = webpush.generateVAPIDKeys();
+  activeVapidKeys = {
+    publicKey: generated.publicKey,
+    privateKey: generated.privateKey,
+    subject
+  };
+
+  try {
+    if (!fs.existsSync(VAULT_DIR)) {
+      fs.mkdirSync(VAULT_DIR, { recursive: true, mode: 0o700 });
+    }
+    fs.writeFileSync(VAPID_VAULT_FILE, encryptJsonPayload(activeVapidKeys), { mode: 0o600 });
+  } catch (err) {
+    console.warn("No se pudo persistir par VAPID cifrado:", err);
+  }
+
+  webpush.setVapidDetails(activeVapidKeys.subject, activeVapidKeys.publicKey, activeVapidKeys.privateKey);
+  return activeVapidKeys;
+}
+
+function savePushStoreToVault(): void {
+  try {
+    if (!fs.existsSync(VAULT_DIR)) {
+      fs.mkdirSync(VAULT_DIR, { recursive: true, mode: 0o700 });
+    }
+    const payload = {
+      devices: Object.fromEntries(pushDevicesStore.entries()),
+      preferences: Object.fromEntries(pushPreferencesStore.entries()),
+      logs: Object.fromEntries(pushDeliveryLogsStore.entries())
+    };
+    fs.writeFileSync(PUSH_STORE_VAULT_FILE, encryptJsonPayload(payload), { mode: 0o600 });
+  } catch (err) {
+    console.warn("No se pudo persistir el almacén Push cifrado:", err);
+  }
+}
+
+function loadPushStoreOnStartup(): void {
+  try {
+    ensureVapidKeys();
+    if (!fs.existsSync(PUSH_STORE_VAULT_FILE)) return;
+    const loaded = decryptJsonPayload<{
+      devices?: Record<string, any[]>;
+      preferences?: Record<string, any>;
+      logs?: Record<string, any[]>;
+    }>(fs.readFileSync(PUSH_STORE_VAULT_FILE, "utf8"));
+    if (!loaded) return;
+    if (loaded.devices) {
+      for (const [k, v] of Object.entries(loaded.devices)) {
+        if (Array.isArray(v)) pushDevicesStore.set(k, v);
+      }
+    }
+    if (loaded.preferences) {
+      for (const [k, v] of Object.entries(loaded.preferences)) {
+        if (v && typeof v === "object") pushPreferencesStore.set(k, v);
+      }
+    }
+    if (loaded.logs) {
+      for (const [k, v] of Object.entries(loaded.logs)) {
+        if (Array.isArray(v)) pushDeliveryLogsStore.set(k, v);
       }
     }
   } catch {}
@@ -851,6 +984,581 @@ Para cada renglón o producto identifica cuando estén disponibles:
         error: msg
       });
     }
+  });
+
+  // ============================================================================
+  // 8. MOTOR DE NOTIFICACIONES PUSH MULTIDISPOSITIVO Y PREFERENCIAS DE USUARIO
+  // ============================================================================
+  loadPushStoreOnStartup();
+
+  // 8a. Obtener clave pública VAPID (nunca se expone la clave privada)
+  app.get("/api/push/vapid-public-key", (_req, res) => {
+    try {
+      const vapid = ensureVapidKeys();
+      res.json({
+        ok: true,
+        publicKey: vapid.publicKey
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Error al obtener llave pública VAPID";
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // 8b. Guardar preferencias de notificaciones por usuario
+  app.post("/api/push/preferences", (req, res) => {
+    try {
+      const { sedeId = "principal", userId, preferences } = req.body || {};
+      const cleanTenant = sanitizeTenantId(String(sedeId));
+      const cleanUserId = String(userId || preferences?.userId || "").trim();
+      if (!cleanUserId || !preferences || typeof preferences !== "object") {
+        res.status(400).json({ ok: false, error: "Se requieren userId y el objeto preferences." });
+        return;
+      }
+      const key = `${cleanTenant}::${cleanUserId}`;
+      const record = {
+        ...preferences,
+        userId: cleanUserId,
+        sedeId: cleanTenant,
+        updatedAt: Date.now()
+      };
+      pushPreferencesStore.set(key, record);
+      savePushStoreToVault();
+      res.json({ ok: true, preferences: record });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Error al guardar preferencias";
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // 8c. Obtener preferencias de notificaciones por usuario
+  app.get("/api/push/preferences", (req, res) => {
+    const cleanTenant = sanitizeTenantId(String(req.query.sedeId || "principal"));
+    const cleanUserId = String(req.query.userId || "").trim();
+    if (!cleanUserId) {
+      res.status(400).json({ ok: false, error: "Se requiere userId." });
+      return;
+    }
+    const key = `${cleanTenant}::${cleanUserId}`;
+    res.json({
+      ok: true,
+      preferences: pushPreferencesStore.get(key) || null
+    });
+  });
+
+  // 8d. Registrar o actualizar dispositivo Push para un usuario
+  app.post("/api/push/subscribe", (req, res) => {
+    try {
+      const { sedeId = "principal", device, preferences } = req.body || {};
+      const cleanTenant = sanitizeTenantId(String(sedeId || device?.sedeId || "principal"));
+      if (!device || !device.userId) {
+        res.status(400).json({ ok: false, error: "Datos del dispositivo incompletos." });
+        return;
+      }
+
+      if (preferences && typeof preferences === "object") {
+        const prefKey = `${cleanTenant}::${String(device.userId).trim()}`;
+        pushPreferencesStore.set(prefKey, {
+          ...preferences,
+          userId: String(device.userId).trim(),
+          sedeId: cleanTenant,
+          updatedAt: Date.now()
+        });
+      }
+
+      const currentDevices = pushDevicesStore.get(cleanTenant) || [];
+      const deviceId = String(device.id || `dev-${Date.now()}`).trim();
+      const endpoint = String(device.endpoint || "").trim();
+
+      const filtered = currentDevices.filter(
+        (d) => d.id !== deviceId && (!endpoint || d.endpoint !== endpoint)
+      );
+
+      const newEntry = {
+        ...device,
+        id: deviceId,
+        sedeId: cleanTenant,
+        active: device.active !== false,
+        lastActiveAt: Date.now()
+      };
+
+      const updated = [newEntry, ...filtered].slice(0, 200);
+      pushDevicesStore.set(cleanTenant, updated);
+      savePushStoreToVault();
+
+      res.json({
+        ok: true,
+        device: newEntry,
+        devices: updated.filter((d) => d.userId === device.userId)
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Error al registrar dispositivo Push";
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // 8e. Listar dispositivos vinculados de un usuario o tenant
+  app.get("/api/push/devices", (req, res) => {
+    const cleanTenant = sanitizeTenantId(String(req.query.sedeId || "principal"));
+    const cleanUserId = String(req.query.userId || "").trim();
+    const list = pushDevicesStore.get(cleanTenant) || [];
+    const filtered = cleanUserId ? list.filter((d) => d.userId === cleanUserId) : list;
+    res.json({
+      ok: true,
+      devices: filtered
+    });
+  });
+
+  // 8f. Desvincular un dispositivo específico
+  app.delete("/api/push/devices/:deviceId", (req, res) => {
+    const cleanTenant = sanitizeTenantId(String(req.query.sedeId || "principal"));
+    const deviceId = String(req.params.deviceId || "").trim();
+    const current = pushDevicesStore.get(cleanTenant) || [];
+    const updated = current.filter((d) => d.id !== deviceId);
+    pushDevicesStore.set(cleanTenant, updated);
+    savePushStoreToVault();
+    res.json({ ok: true, removedId: deviceId });
+  });
+
+  // 8g. Limpiar suscripciones inválidas o inactivas
+  app.post("/api/push/cleanup-invalid", (req, res) => {
+    const cleanTenant = sanitizeTenantId(String(req.body?.sedeId || "principal"));
+    const cleanUserId = String(req.body?.userId || "").trim();
+    const current = pushDevicesStore.get(cleanTenant) || [];
+    let removedCount = 0;
+    const kept = current.filter((d) => {
+      if (cleanUserId && d.userId !== cleanUserId) return true;
+      const hasValidSub =
+        d.active !== false &&
+        Boolean(d.endpoint && d.keys?.p256dh && d.keys?.auth);
+      if (!hasValidSub) {
+        removedCount++;
+        return false;
+      }
+      return true;
+    });
+    pushDevicesStore.set(cleanTenant, kept);
+    savePushStoreToVault();
+    res.json({
+      ok: true,
+      removedCount,
+      devices: cleanUserId ? kept.filter((d) => d.userId === cleanUserId) : kept
+    });
+  });
+
+  // 8h. Despachar notificación Push en tiempo real respetando preferencias, canales y permisos
+  app.post("/api/push/dispatch", async (req, res) => {
+    try {
+      ensureVapidKeys();
+      const {
+        sedeId = "principal",
+        notification,
+        registeredUsers = [],
+        userPreferencesMap = {},
+        extraDevices = []
+      } = req.body || {};
+
+      if (!notification || !notification.tipoEvento || !notification.titulo) {
+        res.status(400).json({ ok: false, error: "Payload de notificación inválido." });
+        return;
+      }
+
+      const cleanTenant = sanitizeTenantId(String(sedeId || notification.sedeId || "principal"));
+      const fingerprint = String(notification.fingerprint || notification.id || "").trim();
+      const now = Date.now();
+
+      // Control anti-duplicados (ventana de 8 segundos para la misma huella)
+      if (fingerprint) {
+        const dedupKey = `${cleanTenant}::${fingerprint}`;
+        const lastSent = pushDedupCache.get(dedupKey) || 0;
+        if (now - lastSent < 8000) {
+          res.json({
+            ok: true,
+            deduplicated: true,
+            enviadosExitosos: 0,
+            omitidosPorPreferencia: 0
+          });
+          return;
+        }
+        pushDedupCache.set(dedupKey, now);
+      }
+
+      // Sincronizar preferencias y dispositivos adicionales enviados desde el cliente
+      if (userPreferencesMap && typeof userPreferencesMap === "object") {
+        for (const [uid, prefObj] of Object.entries(userPreferencesMap)) {
+          if (uid && prefObj && typeof prefObj === "object") {
+            pushPreferencesStore.set(`${cleanTenant}::${uid}`, prefObj);
+          }
+        }
+      }
+
+      const storedDevices = pushDevicesStore.get(cleanTenant) || [];
+      const mergedDevicesMap = new Map<string, any>();
+      for (const d of [...storedDevices, ...(Array.isArray(extraDevices) ? extraDevices : [])]) {
+        if (d && d.id) {
+          mergedDevicesMap.set(d.id, d);
+        }
+      }
+      const allDevices = Array.from(mergedDevicesMap.values());
+
+      const usersById = new Map<string, any>();
+      if (Array.isArray(registeredUsers)) {
+        for (const u of registeredUsers) {
+          if (u && u.id) usersById.set(String(u.id), u);
+        }
+      }
+
+      let totalDispositivosEvaluados = 0;
+      let enviadosExitosos = 0;
+      let omitidosPorPreferencia = 0;
+      let omitidosPorPermisoRol = 0;
+      let suscripcionesInvalidasEliminadas = 0;
+      const detalles: Array<{
+        deviceId: string;
+        userId: string;
+        deviceLabel: string;
+        estado: "enviado" | "omitido_preferencia" | "omitido_permiso" | "error_red" | "suscripcion_invalida";
+        motivo?: string;
+      }> = [];
+      const invalidDeviceIds = new Set<string>();
+
+      for (const dev of allDevices) {
+        totalDispositivosEvaluados++;
+        const uid = String(dev.userId || "");
+        const deviceLabel = String(dev.deviceLabel || `${dev.platform || "Dispositivo"} (${dev.browser || "Web"})`);
+        const userObj = usersById.get(uid);
+
+        // 1. Validar aislamiento de sede, rol, módulo y departamento
+        if (userObj) {
+          if (userObj.activo === false || userObj.estado === "Inactivo") {
+            omitidosPorPermisoRol++;
+            detalles.push({
+              deviceId: dev.id,
+              userId: uid,
+              deviceLabel,
+              estado: "omitido_permiso",
+              motivo: "Usuario desactivado"
+            });
+            continue;
+          }
+          const isAdmin =
+            userObj.rol === "Administrador" ||
+            userObj.rol === "admin" ||
+            Boolean(userObj.accesoTotal);
+          if (notification.soloAdmin && !isAdmin) {
+            omitidosPorPermisoRol++;
+            detalles.push({
+              deviceId: dev.id,
+              userId: uid,
+              deviceLabel,
+              estado: "omitido_permiso",
+              motivo: "Evento restringido a administradores"
+            });
+            continue;
+          }
+          if (
+            notification.usuariosDestinoIds &&
+            Array.isArray(notification.usuariosDestinoIds) &&
+            notification.usuariosDestinoIds.length > 0 &&
+            !notification.usuariosDestinoIds.includes(uid) &&
+            !notification.usuariosDestinoIds.includes(userObj.usuario) &&
+            !isAdmin
+          ) {
+            omitidosPorPermisoRol++;
+            detalles.push({
+              deviceId: dev.id,
+              userId: uid,
+              deviceLabel,
+              estado: "omitido_permiso",
+              motivo: "No es destinatario directo"
+            });
+            continue;
+          }
+          if (notification.restringirADepartamento && notification.departamentoDestino && !isAdmin) {
+            const uDept = String(userObj.departamento || "").trim().toLowerCase();
+            const targetDept = String(notification.departamentoDestino || "").trim().toLowerCase();
+            if (uDept && targetDept && uDept !== targetDept) {
+              omitidosPorPermisoRol++;
+              detalles.push({
+                deviceId: dev.id,
+                userId: uid,
+                deviceLabel,
+                estado: "omitido_permiso",
+                motivo: "Otro departamento"
+              });
+              continue;
+            }
+          }
+          const userMods = Array.isArray(userObj.modulos)
+            ? userObj.modulos
+            : Array.isArray(userObj.modulosHabilitados)
+            ? userObj.modulosHabilitados
+            : null;
+          if (notification.requiereModulo && !isAdmin && userMods) {
+            if (!userMods.includes(notification.requiereModulo)) {
+              omitidosPorPermisoRol++;
+              detalles.push({
+                deviceId: dev.id,
+                userId: uid,
+                deviceLabel,
+                estado: "omitido_permiso",
+                motivo: `Sin acceso al módulo ${notification.requiereModulo}`
+              });
+              continue;
+            }
+          }
+        }
+
+        // 2. Validar preferencias individuales del usuario y canal según tipo de dispositivo (Móvil vs PC)
+        const userPrefs = pushPreferencesStore.get(`${cleanTenant}::${uid}`);
+        const isMobile = dev.deviceType === "mobile";
+        if (userPrefs) {
+          if (userPrefs.globalEnabled === false) {
+            omitidosPorPreferencia++;
+            detalles.push({
+              deviceId: dev.id,
+              userId: uid,
+              deviceLabel,
+              estado: "omitido_preferencia",
+              motivo: "Notificaciones globales desactivadas"
+            });
+            continue;
+          }
+          const catPref = userPrefs.categorias?.[notification.categoria];
+          if (catPref) {
+            if (catPref.enabled === false) {
+              omitidosPorPreferencia++;
+              detalles.push({
+                deviceId: dev.id,
+                userId: uid,
+                deviceLabel,
+                estado: "omitido_preferencia",
+                motivo: `Categoría ${notification.categoria} desactivada`
+              });
+              continue;
+            }
+            const catChannelAllowed = isMobile
+              ? catPref.canales?.pushMobile !== false
+              : catPref.canales?.pushDesktop !== false;
+            if (!catChannelAllowed) {
+              omitidosPorPreferencia++;
+              detalles.push({
+                deviceId: dev.id,
+                userId: uid,
+                deviceLabel,
+                estado: "omitido_preferencia",
+                motivo: isMobile ? "Canal Push Móvil desactivado en categoría" : "Canal Push PC desactivado en categoría"
+              });
+              continue;
+            }
+          }
+          const evPref = userPrefs.eventos?.[notification.tipoEvento];
+          if (evPref) {
+            if (evPref.enabled === false) {
+              omitidosPorPreferencia++;
+              detalles.push({
+                deviceId: dev.id,
+                userId: uid,
+                deviceLabel,
+                estado: "omitido_preferencia",
+                motivo: `Evento ${notification.tipoEvento} desactivado`
+              });
+              continue;
+            }
+            const evChannelAllowed = isMobile
+              ? evPref.canales?.pushMobile !== false
+              : evPref.canales?.pushDesktop !== false;
+            if (!evChannelAllowed) {
+              omitidosPorPreferencia++;
+              detalles.push({
+                deviceId: dev.id,
+                userId: uid,
+                deviceLabel,
+                estado: "omitido_preferencia",
+                motivo: isMobile ? "Canal Push Móvil desactivado para evento" : "Canal Push PC desactivado para evento"
+              });
+              continue;
+            }
+          }
+        }
+
+        // 3. Verificar suscripción Web Push válida y transmitir con cifrado estándar RFC 8291
+        if (!dev.active || !dev.endpoint || !dev.keys?.p256dh || !dev.keys?.auth) {
+          detalles.push({
+            deviceId: dev.id,
+            userId: uid,
+            deviceLabel,
+            estado: "suscripcion_invalida",
+            motivo: "Dispositivo sin llaves Web Push activas"
+          });
+          continue;
+        }
+
+        const safePushPayload = JSON.stringify({
+          notificationId: notification.id,
+          title: String(notification.titulo || "Alerta del Sistema").slice(0, 120),
+          body: String(notification.mensaje || "").slice(0, 240),
+          tag: `notif-${notification.id}`,
+          icon: "/icons/icon-192.png",
+          badge: "/icons/icon-192.png",
+          requireInteraction: notification.prioridad === "critica" || notification.prioridad === "alta",
+          targetTab: notification.targetTab || "notificaciones",
+          targetRecordId: notification.targetRecordId || "",
+          targetProductCode: notification.targetProductCode || "",
+          targetFilter: notification.targetFilter || "",
+          url: `/?notifTab=${encodeURIComponent(notification.targetTab || "notificaciones")}&notifRecord=${encodeURIComponent(notification.targetRecordId || "")}&notifProduct=${encodeURIComponent(notification.targetProductCode || "")}&notifId=${encodeURIComponent(notification.id || "")}`
+        });
+
+        try {
+          await webpush.sendNotification(
+            {
+              endpoint: dev.endpoint,
+              expirationTime: dev.expirationTime || null,
+              keys: {
+                p256dh: dev.keys.p256dh,
+                auth: dev.keys.auth
+              }
+            },
+            safePushPayload,
+            {
+              TTL: 86400,
+              urgency:
+                notification.prioridad === "critica" || notification.prioridad === "alta"
+                  ? "high"
+                  : "normal"
+            }
+          );
+          enviadosExitosos++;
+          detalles.push({
+            deviceId: dev.id,
+            userId: uid,
+            deviceLabel,
+            estado: "enviado"
+          });
+        } catch (pushErr: any) {
+          const statusCode = Number(pushErr?.statusCode || 0);
+          if (statusCode === 404 || statusCode === 410) {
+            invalidDeviceIds.add(dev.id);
+            suscripcionesInvalidasEliminadas++;
+            detalles.push({
+              deviceId: dev.id,
+              userId: uid,
+              deviceLabel,
+              estado: "suscripcion_invalida",
+              motivo: `Suscripción expirada (HTTP ${statusCode}) eliminada automáticamente`
+            });
+          } else {
+            detalles.push({
+              deviceId: dev.id,
+              userId: uid,
+              deviceLabel,
+              estado: "error_red",
+              motivo: pushErr?.message || `Error HTTP ${statusCode}`
+            });
+          }
+        }
+      }
+
+      if (invalidDeviceIds.size > 0) {
+        const remaining = allDevices.filter((d) => !invalidDeviceIds.has(d.id));
+        pushDevicesStore.set(cleanTenant, remaining);
+      } else {
+        pushDevicesStore.set(cleanTenant, allDevices);
+      }
+
+      const logRecord = {
+        id: `pushlog-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        notificacionId: notification.id,
+        tipoEvento: notification.tipoEvento,
+        categoria: notification.categoria,
+        titulo: notification.titulo,
+        timestamp: now,
+        totalDispositivosEvaluados,
+        enviadosExitosos,
+        omitidosPorPreferencia,
+        omitidosPorPermisoRol,
+        suscripcionesInvalidasEliminadas,
+        detalles
+      };
+
+      const prevLogs = pushDeliveryLogsStore.get(cleanTenant) || [];
+      pushDeliveryLogsStore.set(cleanTenant, [logRecord, ...prevLogs].slice(0, 80));
+      savePushStoreToVault();
+
+      res.json({
+        ok: true,
+        log: logRecord
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Error al despachar notificaciones Push";
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // 8i. Enviar una notificación Push de prueba inmediata a un usuario o dispositivo
+  app.post("/api/push/test", async (req, res) => {
+    try {
+      ensureVapidKeys();
+      const { sedeId = "principal", userId, userNombre = "Usuario", deviceId } = req.body || {};
+      const cleanTenant = sanitizeTenantId(String(sedeId));
+      const allDevices = pushDevicesStore.get(cleanTenant) || [];
+      const targetDevices = allDevices.filter((d) => {
+        if (deviceId) return d.id === deviceId;
+        if (userId) return d.userId === userId;
+        return false;
+      });
+
+      let enviados = 0;
+      const errores: string[] = [];
+      for (const dev of targetDevices) {
+        if (!dev.endpoint || !dev.keys?.p256dh || !dev.keys?.auth) continue;
+        const payload = JSON.stringify({
+          notificationId: `test-${Date.now()}`,
+          title: "Notificación Push de Prueba — Control Stock",
+          body: `Hola ${userNombre}, tu dispositivo ${dev.deviceLabel || dev.platform || ""} está recibiendo alertas Push en tiempo real correctamente.`,
+          tag: `test-push-${Date.now()}`,
+          icon: "/icons/icon-192.png",
+          badge: "/icons/icon-192.png",
+          targetTab: "notificaciones",
+          url: "/?notifTab=notificaciones"
+        });
+        try {
+          await webpush.sendNotification(
+            {
+              endpoint: dev.endpoint,
+              keys: {
+                p256dh: dev.keys.p256dh,
+                auth: dev.keys.auth
+              }
+            },
+            payload,
+            { TTL: 3600, urgency: "high" }
+          );
+          enviados++;
+        } catch (err: any) {
+          errores.push(err?.message || "Fallo al enviar a endpoint");
+        }
+      }
+
+      res.json({
+        ok: true,
+        dispositivosEncontrados: targetDevices.length,
+        enviados,
+        errores
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Error en prueba Push";
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // 8j. Consultar historial de entregas Push
+  app.get("/api/push/delivery-logs", (req, res) => {
+    const cleanTenant = sanitizeTenantId(String(req.query.sedeId || "principal"));
+    res.json({
+      ok: true,
+      logs: pushDeliveryLogsStore.get(cleanTenant) || []
+    });
   });
 
   // Integración Vite en desarrollo / archivos estáticos en producción

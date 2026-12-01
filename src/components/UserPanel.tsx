@@ -12,6 +12,7 @@ export const MODULOS_DISPONIBLES = [
   { id: "solicitudes", nombre: "Órdenes / Solicitudes" },
   { id: "consumos", nombre: "Consumos (Salidas por Departamento)" },
   { id: "historial", nombre: "Historial Movs" },
+  { id: "notificaciones", nombre: "Notificaciones (Alertas Push y Preferencias)" },
   { id: "usuarios", nombre: "Personal (Usuarios)" },
   { id: "configuracion", nombre: "Configurar (Sistema)" },
 ];
@@ -57,7 +58,7 @@ export default function UserPanel({
   const [newRole, setNewRole] = useState<"Administrador" | "Operador">("Operador");
   const [newState, setNewState] = useState<"Activo" | "Inactivo">("Activo");
   const [newDepartment, setNewDepartment] = useState("");
-  const [newModulos, setNewModulos] = useState<string[]>(["solicitudes", "consumos", "historial"]);
+  const [newModulos, setNewModulos] = useState<string[]>(["solicitudes", "consumos", "historial", "notificaciones"]);
   const [newPermisosModulos, setNewPermisosModulos] = useState<Record<string, NivelPermisoModulo>>({});
   const [newCatalogos, setNewCatalogos] = useState<string[]>([]);
 
@@ -78,9 +79,9 @@ export default function UserPanel({
   // Auto-fill modules defaults based on selected role for new user
   useEffect(() => {
     if (newRole === "Administrador") {
-      setNewModulos(["inventory", "validacion", "dgii", "carga_masiva", "solicitudes", "consumos", "historial", "usuarios", "configuracion"]);
+      setNewModulos(["inventory", "validacion", "dgii", "carga_masiva", "solicitudes", "consumos", "historial", "notificaciones", "usuarios", "configuracion"]);
     } else {
-      setNewModulos(["validacion", "solicitudes", "consumos", "historial"]);
+      setNewModulos(["validacion", "solicitudes", "consumos", "historial", "notificaciones"]);
     }
   }, [newRole]);
 
@@ -100,9 +101,9 @@ export default function UserPanel({
     if (user.modulos && Array.isArray(user.modulos)) {
       initialMods = user.modulos;
     } else if (user.rol === "Administrador") {
-      initialMods = ["inventory", "validacion", "dgii", "carga_masiva", "solicitudes", "consumos", "historial", "usuarios", "configuracion"];
+      initialMods = ["inventory", "validacion", "dgii", "carga_masiva", "solicitudes", "consumos", "historial", "notificaciones", "usuarios", "configuracion"];
     } else {
-      initialMods = ["validacion", "solicitudes", "consumos", "historial"];
+      initialMods = ["validacion", "solicitudes", "consumos", "historial", "notificaciones"];
     }
     setEditModulos(initialMods);
 
