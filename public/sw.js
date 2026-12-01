@@ -52,19 +52,39 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function formatNotificationHour(ts) {
+  try {
+    return new Date(ts || Date.now()).toLocaleTimeString('es-DO', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true
+    });
+  } catch {
+    return '';
+  }
+}
+
 function buildNotificationOptions(payload) {
   const iconUrl = getScopeUrl('./pwa-192x192.png');
   const badgeUrl = getScopeUrl('./favicon.png');
   const tag = payload.tag || payload.id || `notif-${Date.now()}`;
+  const ts = payload.timestamp || Date.now();
+  const formattedHour = payload.formattedTime || formatNotificationHour(ts);
+  const rawBody = payload.body || payload.mensaje || 'Nueva actualización en Control de Stock';
+  const bodyWithTime =
+    formattedHour && !rawBody.includes(formattedHour)
+      ? `${rawBody}\n🕒 ${formattedHour}`
+      : rawBody;
+
   return {
-    body: payload.body || payload.mensaje || 'Nueva actualización en Control de Stock',
-    icon: payload.icon || iconUrl,
-    badge: payload.badge || badgeUrl,
+    body: bodyWithTime,
+    icon: payload.icon && !payload.icon.includes('/icons/') ? payload.icon : iconUrl,
+    badge: payload.badge && !payload.badge.includes('/icons/') ? payload.badge : badgeUrl,
     tag,
-    renotify: false,
+    renotify: true,
     requireInteraction: Boolean(payload.requireInteraction),
-    vibrate: [180, 80, 180],
-    timestamp: payload.timestamp || Date.now(),
+    vibrate: [200, 100, 200],
+    timestamp: ts,
     data: {
       notificationId: payload.id || payload.notificationId || '',
       targetTab: payload.targetTab || 'notificaciones',
@@ -74,12 +94,14 @@ function buildNotificationOptions(payload) {
       targetFilter: payload.targetFilter || '',
       categoria: payload.categoria || '',
       tipoEvento: payload.tipoEvento || '',
+      usuarioAccion: payload.usuarioAccion || '',
+      formattedTime: formattedHour,
       url: payload.url || getScopeUrl('./')
     },
     actions: [
       {
         action: 'open',
-        title: 'Ver registro'
+        title: 'Ver detalle'
       },
       {
         action: 'dismiss',

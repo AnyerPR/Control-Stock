@@ -19,9 +19,28 @@ import {
   SolicitudVerificacionProducto,
   Usuario
 } from "../types";
+import { emitirNotificacionSistema } from "./notificacionesUtils";
+import { withFirestoreTimeout } from "./consumosUtils";
 
 const isLocalFileMode = () =>
   typeof window !== "undefined" && window.location.protocol === "file:";
+
+function appendLocalMovimientoRecord(movRecord: Movimiento): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const rawMovs = localStorage.getItem("offline_movimientos");
+      const movList: Movimiento[] = rawMovs ? JSON.parse(rawMovs) : [];
+      const filtered = movList.filter((m) => m && m.id !== movRecord.id);
+      localStorage.setItem(
+        "offline_movimientos",
+        JSON.stringify([movRecord, ...filtered].slice(0, 600))
+      );
+    }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new Event("offline_movimientos_update"));
+    }
+  } catch {}
+}
 
 export function getNowDateAndTime(): { fecha: string; hora: string; timestamp: number } {
   const now = new Date();
@@ -99,7 +118,7 @@ export async function recordValidacionAuditLog(
 
   if (!isLocalFileMode()) {
     try {
-      await setDoc(tenantDoc("historial_validacion", record.id), record);
+      await withFirestoreTimeout(setDoc(tenantDoc("historial_validacion", record.id), record), 3500);
     } catch (err) {
       console.warn("No se pudo guardar historial_validacion en Firestore:", err);
     }
@@ -118,7 +137,9 @@ export async function saveValidacionDocumentoRecord(
   saveLocalList("local_validaciones_documentos", updated, "validacion_data_updated");
 
   if (!isLocalFileMode()) {
-    await setDoc(tenantDoc("validaciones_documentos", record.id), record);
+    try {
+      await withFirestoreTimeout(setDoc(tenantDoc("validaciones_documentos", record.id), record), 3500);
+    } catch {}
   }
 
   await recordValidacionAuditLog({
@@ -130,6 +151,21 @@ export async function saveValidacionDocumentoRecord(
     departamento: normalizeDepartmentName(currentUser.departamento),
     detalles: record.observacionesGenerales
   });
+
+  emitirNotificacionSistema({
+    sedeId: getActiveFarmaciaId(),
+    tipoEvento: record.itemsConDiscrepancia > 0 ? "diferencias_inventario" : "operaciones_realizadas",
+    titulo:
+      record.itemsConDiscrepancia > 0
+        ? `Diferencias detectadas en Validación #${record.numeroValidacion}`
+        : `Validación documental #${record.numeroValidacion} completada`,
+    mensaje: `${currentUser.nombre} validó el documento "${record.nombreArchivo}" (${record.totalItems} productos: ${record.itemsCoincidentes} coinciden, ${record.itemsConDiscrepancia} con diferencias).`,
+    prioridad: record.itemsConDiscrepancia > 0 ? "alta" : "normal",
+    moduloOrigen: "Validación y Ajustes",
+    targetTab: "validacion",
+    targetRecordId: record.id,
+    currentUser
+  }).catch(() => {});
 }
 
 /**
@@ -144,7 +180,9 @@ export async function createPropuestaAjusteInventario(
   saveLocalList("local_propuestas_ajuste", updated, "validacion_data_updated");
 
   if (!isLocalFileMode()) {
-    await setDoc(tenantDoc("propuestas_ajuste_inventario", propuesta.id), propuesta);
+    try {
+      await withFirestoreTimeout(setDoc(tenantDoc("propuestas_ajuste_inventario", propuesta.id), propuesta), 3500);
+    } catch {}
   }
 
   await recordValidacionAuditLog({
@@ -164,6 +202,19 @@ export async function createPropuestaAjusteInventario(
     departamento: normalizeDepartmentName(currentUser.departamento),
     detalles: propuesta.observacionesValidacion
   });
+
+  emitirNotificacionSistema({
+    sedeId: getActiveFarmaciaId(),
+    tipoEvento: "movimientos_pendientes_aprobacion",
+    titulo: `Propuesta de Ajuste Pendiente #${propuesta.codigoPropuesta}`,
+    mensaje: `${currentUser.nombre} solicitó un ajuste en ${propuesta.productoNombreActual} (${propuesta.productoCodigo}). Sistema: ${propuesta.existenciaSistemaActual} → ${propuesta.existenciaSistemaPropuesta} | Físico: ${propuesta.existenciaFisicaActual} → ${propuesta.existenciaFisicaPropuesta}.`,
+    prioridad: "alta",
+    moduloOrigen: "Validación y Ajustes",
+    targetTab: "validacion",
+    targetRecordId: propuesta.id,
+    targetProductCode: propuesta.productoCodigo,
+    currentUser
+  }).catch(() => {});
 }
 
 /**
@@ -265,19 +316,29 @@ export async function resolvePropuestaAjusteInventario(params: {
         usuario: `${currentUser.nombre} (${currentUser.usuario})`,
         fecha: new Date(timestamp).toISOString(),
         timestamp,
-        catalogId: propuesta.catalogId || targetProd.catalogId || "default-cat"
+        catalogId: propuesta.catalogId || targetProd.catalogId || "default-cat",
+        numeroFactura: propuesta.codigoPropuesta
       };
 
+      // Siempre guardar inmediatamente en localStorage y emitir offline_movimientos_update para actualización en tiempo real
+      appendLocalMovimientoRecord(movRecord);
+      try {
+        localStorage.setItem("offline_productos", JSON.stringify(nextProducts));
+        window.dispatchEvent(new Event("offline_productos_update"));
+      } catch {}
+
       if (!isLocalFileMode()) {
-        await setDoc(tenantDoc("productos", updatedProduct.codigo), updatedProduct);
-        await setDoc(tenantDoc("movimientos", movRecord.id), movRecord);
-      } else {
         try {
-          localStorage.setItem("offline_products", JSON.stringify(nextProducts));
-          const rawMovs = localStorage.getItem("offline_movimientos");
-          const movList: Movimiento[] = rawMovs ? JSON.parse(rawMovs) : [];
-          localStorage.setItem("offline_movimientos", JSON.stringify([movRecord, ...movList]));
-        } catch {}
+          await withFirestoreTimeout(
+            Promise.all([
+              setDoc(tenantDoc("productos", updatedProduct.codigo.replace(/\//g, "_")), updatedProduct),
+              setDoc(tenantDoc("movimientos", movRecord.id), movRecord)
+            ]),
+            4000
+          );
+        } catch (err) {
+          console.warn("Ajuste guardado localmente; sincronización Firestore diferida:", err);
+        }
       }
     }
   }
@@ -302,7 +363,12 @@ export async function resolvePropuestaAjusteInventario(params: {
   saveLocalList("local_propuestas_ajuste", updatedList, "validacion_data_updated");
 
   if (!isLocalFileMode()) {
-    await setDoc(tenantDoc("propuestas_ajuste_inventario", propuestaActualizada.id), propuestaActualizada);
+    try {
+      await withFirestoreTimeout(
+        setDoc(tenantDoc("propuestas_ajuste_inventario", propuestaActualizada.id), propuestaActualizada),
+        3500
+      );
+    } catch {}
   }
 
   await recordValidacionAuditLog({
@@ -319,6 +385,26 @@ export async function resolvePropuestaAjusteInventario(params: {
     departamento: normalizeDepartmentName(currentUser.departamento),
     detalles: propuestaActualizada.observacionesAutorizacion
   });
+
+  emitirNotificacionSistema({
+    sedeId: getActiveFarmaciaId(),
+    tipoEvento: decision === "APROBADO" ? "ajustes_inventario" : "movimientos_rechazados",
+    titulo:
+      decision === "APROBADO"
+        ? "Ajuste realizado correctamente"
+        : `Ajuste rechazado #${propuestaActualizada.codigoPropuesta}`,
+    mensaje:
+      decision === "APROBADO"
+        ? `Se realizó un ajuste en la operación #${propuestaActualizada.codigoPropuesta} (${propuestaActualizada.productoNombrePropuesto || propuestaActualizada.productoNombreActual}) autorizado por ${currentUser.nombre}.`
+        : `${currentUser.nombre} rechazó la propuesta de ajuste #${propuestaActualizada.codigoPropuesta} (${propuestaActualizada.productoNombreActual}).`,
+    prioridad: "alta",
+    moduloOrigen: "Validación y Ajustes",
+    targetTab: decision === "APROBADO" ? "historial" : "validacion",
+    targetRecordId: movimientoGeneradoId || propuestaActualizada.codigoPropuesta,
+    targetProductCode: propuestaActualizada.productoCodigo,
+    targetFilter: decision === "APROBADO" ? "Ajuste" : undefined,
+    currentUser
+  }).catch(() => {});
 
   return { propuestaActualizada };
 }
@@ -440,6 +526,20 @@ export async function createSolicitudVerificacionProducto(params: {
     departamento: originDept,
     detalles: finalMessage
   });
+
+  emitirNotificacionSistema({
+    sedeId,
+    tipoEvento: "movimientos_pendientes_aprobacion",
+    titulo: `Solicitud de Verificación Física #${solicitud.codigoSolicitud}`,
+    mensaje: `${currentUser.nombre} (${originDept}) solicitó verificar físicamente ${producto.nombre} (${producto.codigo}) en ${targetDept}.`,
+    prioridad: "alta",
+    moduloOrigen: "Validación y Ajustes",
+    targetTab: "validacion",
+    targetRecordId: solicitud.id,
+    targetProductCode: producto.codigo,
+    departamentoDestino: targetDept,
+    currentUser
+  }).catch(() => {});
 
   return solicitud;
 }
@@ -634,6 +734,24 @@ export async function confirmarSolicitudVerificacionFisica(params: {
     departamento: verificadorDept,
     detalles: resumenObservaciones
   });
+
+  emitirNotificacionSistema({
+    sedeId,
+    tipoEvento: detectoDiferencias ? "diferencias_inventario" : "movimientos_completados",
+    titulo: detectoDiferencias
+      ? `Diferencia confirmada en verificación #${solicitud.codigoSolicitud}`
+      : `Verificación física completada #${solicitud.codigoSolicitud}`,
+    mensaje: `${currentUser.nombre} comprobó ${solicitud.productoNombre} (${solicitud.productoCodigo}). Existencia física: ${existenciaFisicaComprobada} und.${
+      propuestaCreada ? ` Se generó propuesta de ajuste #${propuestaCreada.codigoPropuesta}.` : ""
+    }`,
+    prioridad: detectoDiferencias ? "alta" : "normal",
+    moduloOrigen: "Validación y Ajustes",
+    targetTab: "validacion",
+    targetRecordId: solicitud.id,
+    targetProductCode: solicitud.productoCodigo,
+    departamentoDestino: solicitud.departamentoOrigen,
+    currentUser
+  }).catch(() => {});
 
   return { solicitudActualizada, propuestaCreada };
 }

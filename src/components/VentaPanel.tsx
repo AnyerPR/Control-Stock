@@ -1044,7 +1044,8 @@ export default function VentaPanel({
               }${nuevaFactura.clienteNombre ? ` • Cliente: ${nuevaFactura.clienteNombre}` : ""}`
             });
           });
-          localStorage.setItem("offline_movimientos", JSON.stringify(listMovs));
+          localStorage.setItem("offline_movimientos", JSON.stringify(listMovs.slice(0, 600)));
+          window.dispatchEvent(new Event("offline_movimientos_update"));
         }
 
         const nextFacturas = [nuevaFactura, ...facturasHistorial];
@@ -1080,6 +1081,7 @@ export default function VentaPanel({
             });
           }
 
+          const createdMovs: Movimiento[] = [];
           itemsFactura.forEach((item) => {
             const movId = `mov-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
             const movDoc: Movimiento = {
@@ -1102,8 +1104,19 @@ export default function VentaPanel({
                 nuevaFactura.ncf ? ` (${nuevaFactura.ncf})` : ""
               }${nuevaFactura.clienteNombre ? ` • Cliente: ${nuevaFactura.clienteNombre}` : ""}`
             };
+            createdMovs.push(movDoc);
             batch.set(doc(movCol, movId), movDoc);
           });
+
+          try {
+            const storedMovs = localStorage.getItem("offline_movimientos");
+            const listMovs: Movimiento[] = storedMovs ? JSON.parse(storedMovs) : [];
+            localStorage.setItem(
+              "offline_movimientos",
+              JSON.stringify([...createdMovs, ...listMovs].slice(0, 600))
+            );
+            window.dispatchEvent(new Event("offline_movimientos_update"));
+          } catch {}
 
           await batch.commit();
         }

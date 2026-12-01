@@ -228,3 +228,39 @@ test("Emisión sin duplicados y gestión de lectura/eliminación en el Centro de
   await eliminarNotificacionParaUsuario(first.id, receptorId, "principal", loadLocalNotificationsStream("principal"));
   assert.equal(loadLocalNotificationsStream("principal")[0].eliminadaPor.includes(receptorId), true);
 });
+
+test("Notificaciones de ajustes, modificaciones y eliminaciones incluyen actor, operación afectada, fecha/hora exacta y enlace a Movimientos y Operaciones", async () => {
+  memoryStorage.clear();
+
+  const ajusteNotif = await emitirNotificacionSistema({
+    sedeId: "principal",
+    tipoEvento: "ajustes_inventario",
+    titulo: "Ajuste realizado correctamente",
+    mensaje: "Se realizó un ajuste en la operación #12345 (Amoxicilina 500mg • Lote LOT-99).",
+    usuarioOrigenNombre: "Anyer Polanco (anyer)",
+    usuarioOrigenId: "user-anyer",
+    moduloOrigen: "Suministros • Ajustes",
+    targetTab: "historial",
+    targetRecordId: "ajuste-A100-LOT-99-12345",
+    targetProductCode: "A100",
+    targetFilter: "Ajuste",
+    prioridad: "alta",
+  });
+
+  assert.ok(ajusteNotif);
+  assert.equal(ajusteNotif.categoria, "movimientos_operaciones");
+  assert.equal(ajusteNotif.tipoEvento, "ajustes_inventario");
+  assert.equal(ajusteNotif.titulo, "Ajuste realizado correctamente");
+  assert.equal(ajusteNotif.usuarioOrigenNombre, "Anyer Polanco (anyer)");
+  assert.equal(ajusteNotif.targetTab, "historial");
+  assert.equal(ajusteNotif.targetRecordId, "ajuste-A100-LOT-99-12345");
+  assert.equal(ajusteNotif.targetFilter, "Ajuste");
+  assert.ok(ajusteNotif.timestamp > 0);
+  assert.ok(ajusteNotif.fechaHora.length > 0);
+  assert.deepEqual(ajusteNotif.leidaPor, []);
+
+  const stream = loadLocalNotificationsStream("principal");
+  assert.equal(stream.length, 1);
+  assert.equal(stream[0].id, ajusteNotif.id);
+});
+

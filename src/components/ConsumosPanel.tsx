@@ -1847,6 +1847,19 @@ export default function ConsumosPanel({
       setMotivoCorreccion("");
       playSound("positive");
       showToast("Nota de corrección documentada en el historial de la operación.");
+
+      emitirNotificacionSistema({
+        sedeId: activeSedeId,
+        tipoEvento: "modificaciones_registros",
+        titulo: `Se modificó un movimiento (${res.consumoActualizado.numeroOperacion})`,
+        mensaje: `${currentUser.nombre} registró una nota de corrección en el consumo #${res.consumoActualizado.numeroOperacion} de ${res.consumoActualizado.departamentoNombre}: "${motivoCorreccion.trim()}".`,
+        prioridad: "alta",
+        moduloOrigen: "Consumos",
+        targetTab: "consumos",
+        targetRecordId: res.consumoActualizado.id,
+        departamentoDestino: res.consumoActualizado.departamentoNombre,
+        currentUser
+      }).catch(() => {});
     } finally {
       setSavingCorreccion(false);
     }

@@ -49,6 +49,7 @@ import {
 import { hashPassword } from "./Login";
 import PhotoCaptureField from "./PhotoCaptureField";
 import { playSound } from "../utils/audio";
+import { emitirNotificacionSistema } from "../utils/notificacionesUtils";
 import {
   RefreshCw,
   Palette,
@@ -331,6 +332,17 @@ export default function ConfiguracionPanel({
       showToast(
         `${res.responsable.esSubalterno ? "Subalterno" : "Responsable"} "${res.responsable.nombre}" registrado para ${res.responsable.departamentoNombre}.`
       );
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "nuevo_empleado_agregado",
+        titulo: `Nuevo ${res.responsable.esSubalterno ? "Subalterno" : "Responsable"} Registrado`,
+        mensaje: `El usuario ${currentUser.nombre} registró a "${res.responsable.nombre}" (${res.responsable.cargo || "Personal"}) en el departamento ${res.responsable.departamentoNombre}.`,
+        moduloOrigen: "Configuración • Responsables",
+        targetTab: "configuracion",
+        targetRecordId: res.responsable.id,
+        departamentoDestino: res.responsable.departamentoNombre,
+        currentUser
+      }).catch(() => {});
     } catch (err: any) {
       playSound("negative");
       showToast(err?.message || "No se pudo registrar el personal.");
@@ -391,19 +403,43 @@ export default function ConfiguracionPanel({
     });
     setResponsablesList(nextList);
     await persistConsumosConfig(nextList, tiposConsumoList, activeFarmaciaId);
+    const editedId = editingResp.id;
     setEditingResp(null);
     playSound("positive");
     showToast("Personal actualizado y sincronizado con Consumos y Pedidos.");
+    emitirNotificacionSistema({
+      sedeId: activeFarmaciaId,
+      tipoEvento: "modificaciones_configuracion",
+      titulo: `Responsable Actualizado: ${cleanName}`,
+      mensaje: `El usuario ${currentUser.nombre} actualizó los datos de "${cleanName}" en el departamento ${targetDept}.`,
+      moduloOrigen: "Configuración • Responsables",
+      targetTab: "configuracion",
+      targetRecordId: editedId,
+      departamentoDestino: targetDept,
+      currentUser
+    }).catch(() => {});
   };
 
   const handleToggleResponsableActivo = async (resp: ResponsableDepartamento) => {
+    const nextActivo = !resp.activo;
     const nextList = responsablesList.map((r) =>
-      r.id === resp.id ? { ...r, activo: !r.activo, updatedAt: Date.now() } : r
+      r.id === resp.id ? { ...r, activo: nextActivo, updatedAt: Date.now() } : r
     );
     setResponsablesList(nextList);
     await persistConsumosConfig(nextList, tiposConsumoList, activeFarmaciaId);
     playSound("click");
-    showToast(`${resp.esSubalterno ? "Subalterno" : "Responsable"} "${resp.nombre}" ${!resp.activo ? "activado" : "desactivado"}.`);
+    showToast(`${resp.esSubalterno ? "Subalterno" : "Responsable"} "${resp.nombre}" ${nextActivo ? "activado" : "desactivado"}.`);
+    emitirNotificacionSistema({
+      sedeId: activeFarmaciaId,
+      tipoEvento: "modificaciones_configuracion",
+      titulo: `Estado de Personal Modificado: ${resp.nombre}`,
+      mensaje: `El usuario ${currentUser.nombre} ${nextActivo ? "activó" : "desactivó"} a "${resp.nombre}" (${resp.departamentoNombre}).`,
+      moduloOrigen: "Configuración • Responsables",
+      targetTab: "configuracion",
+      targetRecordId: resp.id,
+      departamentoDestino: resp.departamentoNombre,
+      currentUser
+    }).catch(() => {});
   };
 
   const handleCreateTipoConsumoConfig = async (e: React.FormEvent) => {
@@ -432,6 +468,16 @@ export default function ConfiguracionPanel({
     setNewTipoDesc("");
     playSound("positive");
     showToast(`Tipo de consumo "${cleanName}" agregado.`);
+    emitirNotificacionSistema({
+      sedeId: activeFarmaciaId,
+      tipoEvento: "modificaciones_configuracion",
+      titulo: `Nuevo Tipo de Consumo: ${cleanName}`,
+      mensaje: `El usuario ${currentUser.nombre} creó el tipo de consumo "${cleanName}" (${newTipoCategoria}).`,
+      moduloOrigen: "Configuración • Tipos de Consumo",
+      targetTab: "configuracion",
+      targetRecordId: nuevoTipo.id,
+      currentUser
+    }).catch(() => {});
   };
 
   const handleSaveEditTipoConsumo = async (e: React.FormEvent) => {
@@ -439,6 +485,7 @@ export default function ConfiguracionPanel({
     if (!editingTipo) return;
     const cleanName = editTipoNombre.trim();
     if (!cleanName) return;
+    const editedTipoId = editingTipo.id;
     const nextTipos = tiposConsumoList.map((t) =>
       t.id === editingTipo.id
         ? {
@@ -456,6 +503,16 @@ export default function ConfiguracionPanel({
     setEditingTipo(null);
     playSound("positive");
     showToast("Tipo de consumo actualizado.");
+    emitirNotificacionSistema({
+      sedeId: activeFarmaciaId,
+      tipoEvento: "modificaciones_configuracion",
+      titulo: `Tipo de Consumo Modificado: ${cleanName}`,
+      mensaje: `El usuario ${currentUser.nombre} modificó el tipo de consumo "${cleanName}".`,
+      moduloOrigen: "Configuración • Tipos de Consumo",
+      targetTab: "configuracion",
+      targetRecordId: editedTipoId,
+      currentUser
+    }).catch(() => {});
   };
 
   const handleToggleTipoConsumoActivo = async (tipo: TipoConsumoConfig) => {
@@ -466,13 +523,24 @@ export default function ConfiguracionPanel({
       showToast("Debe mantener al menos un tipo de consumo activo.");
       return;
     }
+    const nextActivo = !tipo.activo;
     const nextTipos = tiposConsumoList.map((t) =>
-      t.id === tipo.id ? { ...t, activo: !t.activo, updatedAt: Date.now() } : t
+      t.id === tipo.id ? { ...t, activo: nextActivo, updatedAt: Date.now() } : t
     );
     setTiposConsumoList(nextTipos);
     await persistConsumosConfig(responsablesList, nextTipos, activeFarmaciaId);
     playSound("click");
-    showToast(`Tipo de consumo "${tipo.nombre}" ${!tipo.activo ? "activado" : "desactivado"}.`);
+    showToast(`Tipo de consumo "${tipo.nombre}" ${nextActivo ? "activado" : "desactivado"}.`);
+    emitirNotificacionSistema({
+      sedeId: activeFarmaciaId,
+      tipoEvento: "modificaciones_configuracion",
+      titulo: `Estado de Tipo de Consumo: ${tipo.nombre}`,
+      mensaje: `El usuario ${currentUser.nombre} ${nextActivo ? "activó" : "desactivó"} el tipo de consumo "${tipo.nombre}".`,
+      moduloOrigen: "Configuración • Tipos de Consumo",
+      targetTab: "configuracion",
+      targetRecordId: tipo.id,
+      currentUser
+    }).catch(() => {});
   };
 
   // Multi-Pharmacy (Comercialización) & Institución / Empresa (Imagen 1) state
@@ -837,6 +905,15 @@ export default function ConfiguracionPanel({
 
       playSound("positive");
       showToast(`Datos institucionales de "${cleanNombre}" guardados correctamente.`);
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "modificaciones_configuracion",
+        titulo: `Datos Institucionales Actualizados`,
+        mensaje: `El usuario ${currentUser.nombre} actualizó el perfil institucional de "${cleanNombre}".`,
+        moduloOrigen: "Configuración • Institución",
+        targetTab: "configuracion",
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error guardando datos de la institución:", err);
       alert("Error al guardar los datos de la institución.");
@@ -905,6 +982,17 @@ export default function ConfiguracionPanel({
       setNewDeptName("");
       playSound("positive");
       showToast(`Departamento "${res.departamento.nombre}" creado y registrado en Configuración.`);
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "nuevos_registros",
+        titulo: `Nuevo Departamento Creado: ${res.departamento.nombre}`,
+        mensaje: `El usuario ${currentUser.nombre} registró el departamento "${res.departamento.nombre}".`,
+        moduloOrigen: "Configuración • Departamentos",
+        targetTab: "configuracion",
+        targetRecordId: res.departamento.id,
+        departamentoDestino: res.departamento.nombre,
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error creating department:", err);
       showToast("Error al crear el departamento.");
@@ -923,6 +1011,7 @@ export default function ConfiguracionPanel({
     playSound("action");
 
     try {
+      const prevDeptName = editingDept.nombre;
       const res = await renombrarDepartamentoYAsociaciones({
         departamentoActualNombreOrId: editingDept.id,
         nuevoNombre: rawName,
@@ -943,6 +1032,16 @@ export default function ConfiguracionPanel({
       showToast(
         `Departamento actualizado a "${res.departamento?.nombre}" y sincronizado con sus responsables.`
       );
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "modificaciones_configuracion",
+        titulo: `Departamento Modificado: ${res.departamento?.nombre || rawName}`,
+        mensaje: `El usuario ${currentUser.nombre} renombró el departamento "${prevDeptName}" a "${res.departamento?.nombre || rawName}".`,
+        moduloOrigen: "Configuración • Departamentos",
+        targetTab: "configuracion",
+        targetRecordId: res.departamento?.id,
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error editing department:", err);
       showToast("Error al actualizar el departamento.");
@@ -972,6 +1071,16 @@ export default function ConfiguracionPanel({
         }
       }
       showToast(`Departamento "${dept.nombre}" ${nextActive ? "activado" : "desactivado"}.`);
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "modificaciones_configuracion",
+        titulo: `Estado de Departamento: ${dept.nombre}`,
+        mensaje: `El usuario ${currentUser.nombre} ${nextActive ? "activó" : "desactivó"} el departamento "${dept.nombre}".`,
+        moduloOrigen: "Configuración • Departamentos",
+        targetTab: "configuracion",
+        targetRecordId: dept.id,
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error toggling department state:", err);
       showToast("Error al cambiar el estado del departamento.");
@@ -1020,6 +1129,16 @@ export default function ConfiguracionPanel({
       setNewCatDesc("");
       playSound("positive");
       showToast(`Catálogo "${name}" creado con éxito.`);
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "nuevos_registros",
+        titulo: `Nuevo Catálogo Creado: ${name}`,
+        mensaje: `El usuario ${currentUser.nombre} creó el catálogo "${name}".`,
+        moduloOrigen: "Configuración • Catálogos",
+        targetTab: "configuracion",
+        targetRecordId: id,
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error creating catalog:", err);
       alert("Error al crear el catálogo.");
@@ -1044,6 +1163,7 @@ export default function ConfiguracionPanel({
     playSound("action");
 
     try {
+      const editedCatId = editingCat.id;
       if (isLocalFileMode) {
         const stored = localStorage.getItem("offline_catalogos");
         let list: Catalogo[] = [];
@@ -1065,6 +1185,16 @@ export default function ConfiguracionPanel({
       setEditingCat(null);
       playSound("positive");
       showToast("Catálogo actualizado.");
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "modificaciones_configuracion",
+        titulo: `Catálogo Actualizado: ${name}`,
+        mensaje: `El usuario ${currentUser.nombre} modificó el catálogo "${name}".`,
+        moduloOrigen: "Configuración • Catálogos",
+        targetTab: "configuracion",
+        targetRecordId: editedCatId,
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error updating catalog:", err);
       alert("Error al actualizar el catálogo.");
@@ -1097,6 +1227,16 @@ export default function ConfiguracionPanel({
 
       playSound("positive");
       showToast(`Catálogo "${cat.nombre}" ${nextActive ? "activado" : "desactivado"}.`);
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "modificaciones_configuracion",
+        titulo: `Estado de Catálogo: ${cat.nombre}`,
+        mensaje: `El usuario ${currentUser.nombre} ${nextActive ? "activó" : "desactivó"} el catálogo "${cat.nombre}".`,
+        moduloOrigen: "Configuración • Catálogos",
+        targetTab: "configuracion",
+        targetRecordId: cat.id,
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error toggling catalog active status:", err);
       alert("Error al cambiar estado del catálogo.");
@@ -1129,6 +1269,15 @@ export default function ConfiguracionPanel({
 
       playSound("positive");
       showToast(`Catálogo "${cat.nombre}" eliminado permanentemente.`);
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "modificaciones_configuracion",
+        titulo: `Se eliminó el catálogo "${cat.nombre}"`,
+        mensaje: `El usuario ${currentUser.nombre} eliminó permanentemente el catálogo "${cat.nombre}".`,
+        moduloOrigen: "Configuración • Catálogos",
+        targetTab: "configuracion",
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error deleting catalog:", err);
       alert("Error al eliminar el catálogo.");
@@ -1307,6 +1456,15 @@ export default function ConfiguracionPanel({
       onUpdateColores(localColores);
       playSound("positive");
       showToast("La configuración de colores ha sido guardada y aplicada.");
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "modificaciones_configuracion",
+        titulo: `Tema Visual Actualizado`,
+        mensaje: `El administrador ${currentUser.nombre} actualizó la configuración visual de colores de la aplicación.`,
+        moduloOrigen: "Configuración • Apariencia",
+        targetTab: "configuracion",
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error saving colors:", err);
       alert("Error al guardar la configuración de colores.");
@@ -1391,6 +1549,16 @@ export default function ConfiguracionPanel({
       onUpdatePeriod(nextPeriod);
       playSound("positive");
       showToast(`¡Cierre de mes completado! El nuevo período activo es "${nextPeriod}".`);
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "modificaciones_configuracion",
+        titulo: `Cierre de Período Mensual: ${activePeriod} → ${nextPeriod}`,
+        mensaje: `El administrador ${currentUser.nombre} cerró el período "${activePeriod}" y habilitó el nuevo período "${nextPeriod}".`,
+        moduloOrigen: "Configuración • Período",
+        targetTab: "configuracion",
+        prioridad: "alta",
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error during closing:", err);
       alert("Error al efectuar el cierre del período mensual.");

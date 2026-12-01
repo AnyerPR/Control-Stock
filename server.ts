@@ -1394,19 +1394,29 @@ Para cada renglón o producto identifica cuando estén disponibles:
           continue;
         }
 
+        const notifTimestamp = Number(notification.timestamp || Date.now());
+        const formattedTime = new Date(notifTimestamp).toLocaleTimeString("es-DO", {
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true
+        });
+        const rawMsg = String(notification.mensaje || "").slice(0, 220);
         const safePushPayload = JSON.stringify({
           notificationId: notification.id,
           title: String(notification.titulo || "Alerta del Sistema").slice(0, 120),
-          body: String(notification.mensaje || "").slice(0, 240),
+          body: `${rawMsg}\n🕒 ${formattedTime}`,
+          formattedTime,
+          timestamp: notifTimestamp,
+          usuarioAccion: notification.usuarioOrigenNombre || "Sistema",
           tag: `notif-${notification.id}`,
-          icon: "/icons/icon-192.png",
-          badge: "/icons/icon-192.png",
+          icon: "/pwa-192x192.png",
+          badge: "/favicon.png",
           requireInteraction: notification.prioridad === "critica" || notification.prioridad === "alta",
           targetTab: notification.targetTab || "notificaciones",
           targetRecordId: notification.targetRecordId || "",
           targetProductCode: notification.targetProductCode || "",
           targetFilter: notification.targetFilter || "",
-          url: `/?notifTab=${encodeURIComponent(notification.targetTab || "notificaciones")}&notifRecord=${encodeURIComponent(notification.targetRecordId || "")}&notifProduct=${encodeURIComponent(notification.targetProductCode || "")}&notifId=${encodeURIComponent(notification.id || "")}`
+          url: `/?notifTab=${encodeURIComponent(notification.targetTab || "notificaciones")}&notifRecord=${encodeURIComponent(notification.targetRecordId || "")}&notifProduct=${encodeURIComponent(notification.targetProductCode || "")}&notifFilter=${encodeURIComponent(notification.targetFilter || "")}&notifId=${encodeURIComponent(notification.id || "")}`
         });
 
         try {
@@ -1510,15 +1520,23 @@ Para cada renglón o producto identifica cuando estén disponibles:
 
       let enviados = 0;
       const errores: string[] = [];
+      const testTs = Date.now();
+      const formattedTime = new Date(testTs).toLocaleTimeString("es-DO", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true
+      });
       for (const dev of targetDevices) {
         if (!dev.endpoint || !dev.keys?.p256dh || !dev.keys?.auth) continue;
         const payload = JSON.stringify({
-          notificationId: `test-${Date.now()}`,
-          title: "Notificación Push de Prueba — Control Stock",
-          body: `Hola ${userNombre}, tu dispositivo ${dev.deviceLabel || dev.platform || ""} está recibiendo alertas Push en tiempo real correctamente.`,
-          tag: `test-push-${Date.now()}`,
-          icon: "/icons/icon-192.png",
-          badge: "/icons/icon-192.png",
+          notificationId: `test-${testTs}`,
+          title: "Ajuste realizado correctamente",
+          body: `Hola ${userNombre}, se realizó una prueba Push en tu dispositivo ${dev.deviceLabel || dev.platform || ""}.\n🕒 ${formattedTime}`,
+          formattedTime,
+          timestamp: testTs,
+          tag: `test-push-${testTs}`,
+          icon: "/pwa-192x192.png",
+          badge: "/favicon.png",
           targetTab: "notificaciones",
           url: "/?notifTab=notificaciones"
         });

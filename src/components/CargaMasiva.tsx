@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as XLSX from "@keep-lts/xlsx";
 import { doc, onSnapshot, setDoc, writeBatch } from "firebase/firestore";
-import { db, tenantCollection, tenantDoc } from "../firebase";
+import { db, getActiveFarmaciaId, tenantCollection, tenantDoc } from "../firebase";
 import {
   Producto,
   Usuario,
@@ -20,6 +20,7 @@ import {
   MatchAnalysisResult
 } from "../utils/productMatching";
 import { extractTableMatrixFromPdf } from "../utils/pdfTableExtractor";
+import { emitirNotificacionSistema } from "../utils/notificacionesUtils";
 import { playSound } from "../utils/audio";
 import {
   FileSpreadsheet,
@@ -1587,7 +1588,8 @@ export default function CargaMasiva({
         revertida: false
       };
 
-      if (isLocalFileMode) {
+      // Siempre actualizar offline_movimientos y offline_productos para sincronización instantánea en toda la aplicación
+      try {
         localStorage.setItem("offline_productos", JSON.stringify(workingProducts));
         window.dispatchEvent(new Event("offline_productos_update"));
 
@@ -1595,10 +1597,12 @@ export default function CargaMasiva({
         const existingMovs = storedMovs ? (JSON.parse(storedMovs) as Movimiento[]) : [];
         localStorage.setItem(
           "offline_movimientos",
-          JSON.stringify([...movimientosToSave, ...existingMovs])
+          JSON.stringify([...movimientosToSave, ...existingMovs].slice(0, 600))
         );
         window.dispatchEvent(new Event("offline_movimientos_update"));
-      } else {
+      } catch {}
+
+      if (!isLocalFileMode) {
         const allOps: Array<{ type: "prod" | "mov"; id: string; data: any }> = [];
         for (const [code, updatedProd] of productosToSaveMap.entries()) {
           allOps.push({
@@ -1656,6 +1660,18 @@ export default function CargaMasiva({
       showToast(
         `Importación completada: ${selectedItems.length} lotes procesados (${updatedExistingCodes.size} vinculados, ${productosCreados.length} productos nuevos).`
       );
+
+      emitirNotificacionSistema({
+        sedeId: currentUser?.farmaciaId || getActiveFarmaciaId(),
+        tipoEvento: "nueva_entrada_productos",
+        titulo: `Se registró una nueva operación de Carga Masiva`,
+        mensaje: `${currentUser?.nombre || "Sistema"} importó ${selectedItems.length} lote(s) desde "${cargaRecord.nombreArchivo}" (${productosCreados.length} productos nuevos, ${updatedExistingCodes.size} actualizados).`,
+        prioridad: "alta",
+        moduloOrigen: "Carga Masiva",
+        targetTab: "historial",
+        targetFilter: "Entrada",
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error confirming import:", err);
       showToast(`Error al guardar la importación: ${err instanceof Error ? err.message : String(err)}`);
@@ -1759,7 +1775,7 @@ export default function CargaMasiva({
         .filter((p) => !deleteSet.has(p.codigo))
         .map((p) => saveMap.get(p.codigo) || p);
 
-      if (isLocalFileMode) {
+      try {
         localStorage.setItem("offline_productos", JSON.stringify(restoredProducts));
         window.dispatchEvent(new Event("offline_productos_update"));
 
@@ -1768,7 +1784,9 @@ export default function CargaMasiva({
         const filteredMovs = existingMovs.filter((m) => !movsToRemove.has(m.id));
         localStorage.setItem("offline_movimientos", JSON.stringify(filteredMovs));
         window.dispatchEvent(new Event("offline_movimientos_update"));
-      } else {
+      } catch {}
+
+      if (!isLocalFileMode) {
         const allRevertOps: Array<{ type: "delProd" | "saveProd" | "delMov"; id: string; data?: any }> = [];
         for (const code of productsToDelete) {
           allRevertOps.push({ type: "delProd", id: code.replace(/\//g, "_") });
@@ -1827,6 +1845,18 @@ export default function CargaMasiva({
       showToast(
         `Carga masiva "${record.nombreArchivo || record.fecha}" revertida correctamente. El inventario volvió a su estado anterior.`
       );
+
+      emitirNotificacionSistema({
+        sedeId: currentUser?.farmaciaId || getActiveFarmaciaId(),
+        tipoEvento: "ajustes_inventario",
+        titulo: `Ajuste realizado: Reversión de Carga Masiva`,
+        mensaje: `${currentUser?.nombre || "Administrador"} revirtió la carga masiva "${record.nombreArchivo || record.id}" (${record.importedItems} lotes revertidos).`,
+        prioridad: "alta",
+        moduloOrigen: "Carga Masiva",
+        targetTab: "carga_masiva",
+        targetRecordId: record.id,
+        currentUser
+      }).catch(() => {});
     } catch (err) {
       console.error("Error reverting bulk import:", err);
       showToast(`Error al revertir la carga masiva: ${err instanceof Error ? err.message : String(err)}`);

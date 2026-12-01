@@ -525,6 +525,11 @@ export default function App() {
   const [userPreferences, setUserPreferences] = useState<PreferenciasNotificacionUsuario>(() =>
     createDefaultPreferenciasUsuario(currentUser?.id || "anon", activeFarmaciaId)
   );
+  const [selectedMovementIdFromNotif, setSelectedMovementIdFromNotif] = useState<string | null>(null);
+  const [selectedMovementFilterFromNotif, setSelectedMovementFilterFromNotif] = useState<string | null>(null);
+  const [facebookToastNotif, setFacebookToastNotif] = useState<NotificacionSistema | null>(null);
+  const facebookToastTimerRef = useRef<any>(null);
+  const shownFacebookToastIdsRef = useRef<Set<string>>(new Set());
   const inventoryAlertCacheRef = useRef<Set<string>>(new Set());
 
   // Cargar preferencias individuales cuando cambia el usuario o la sede
@@ -599,11 +604,28 @@ export default function App() {
       );
     } catch {}
 
+    const handleNotifEmitida = (ev: Event) => {
+      const customEv = ev as CustomEvent<NotificacionSistema>;
+      const incoming = customEv.detail;
+      if (!incoming || !incoming.id || incoming.sedeId !== activeFarmaciaId) return;
+      if (shownFacebookToastIdsRef.current.has(incoming.id)) return;
+      if (currentUser && shouldUserReceiveNotification(currentUser, userPreferences, incoming, "inApp")) {
+        shownFacebookToastIdsRef.current.add(incoming.id);
+        setFacebookToastNotif(incoming);
+        if (facebookToastTimerRef.current) clearTimeout(facebookToastTimerRef.current);
+        facebookToastTimerRef.current = setTimeout(() => {
+          setFacebookToastNotif((curr) => (curr?.id === incoming.id ? null : curr));
+        }, 7000);
+      }
+    };
+    window.addEventListener("notificacion_emitida", handleNotifEmitida);
+
     return () => {
       window.removeEventListener("notificacion_stream_updated", handleLocalStreamEvent);
+      window.removeEventListener("notificacion_emitida", handleNotifEmitida);
       if (unsubFirestore) unsubFirestore();
     };
-  }, [activeFarmaciaId]);
+  }, [activeFarmaciaId, currentUser, userPreferences]);
 
   // Contador en tiempo real de notificaciones no leídas para el usuario actual
   const unreadNotificationsCount = useMemo(() => {
@@ -686,6 +708,15 @@ export default function App() {
 
     navigateToTab(finalTab);
 
+    if (finalTab === "historial") {
+      if (notif.targetRecordId) {
+        setSelectedMovementIdFromNotif(notif.targetRecordId);
+      }
+      if (notif.targetFilter) {
+        setSelectedMovementFilterFromNotif(notif.targetFilter);
+      }
+    }
+
     if (notif.targetFilter && finalTab === "inventory") {
       setCatalogFilter(notif.targetFilter);
     }
@@ -712,14 +743,16 @@ export default function App() {
     const notifTab = params.get("notifTab");
     const notifProduct = params.get("notifProduct");
     const notifRecord = params.get("notifRecord");
+    const notifFilter = params.get("notifFilter");
     const notifId = params.get("notifId");
 
-    if (notifTab || notifProduct || notifId) {
+    if (notifTab || notifProduct || notifRecord || notifId) {
       handleNavigateFromNotification({
         id: notifId || undefined,
         targetTab: notifTab || "notificaciones",
         targetProductCode: notifProduct || undefined,
-        targetRecordId: notifRecord || undefined
+        targetRecordId: notifRecord || undefined,
+        targetFilter: notifFilter || undefined
       });
       try {
         const cleanUrl = window.location.pathname;
@@ -2072,33 +2105,47 @@ export default function App() {
     });
   };
 
+  // Sincronizar movimientos en almacenamiento local para acceso inmediato en HistorialMovimientos y Dashboard
+  const appendMovementsToLocalCache = (newMovs: Movimiento[]) => {
+    if (!newMovs || newMovs.length === 0) return;
+    try {
+      const stored = localStorage.getItem("offline_movimientos");
+      let list: Movimiento[] = [];
+      if (stored) {
+        try {
+          const parsed = JSON.parse(stored);
+          if (Array.isArray(parsed)) list = parsed;
+        } catch {}
+      }
+      const newIds = new Set(newMovs.map((m) => m.id));
+      const merged = [...newMovs, ...list.filter((m) => m && !newIds.has(m.id))].slice(0, 1200);
+      localStorage.setItem("offline_movimientos", JSON.stringify(merged));
+      window.dispatchEvent(new Event("offline_movimientos_update"));
+    } catch (e) {
+      console.warn("No se pudo actualizar caché local de movimientos:", e);
+    }
+  };
+
   // Log single inventory movement
-  const saveMovementLog = async (mov: Omit<Movimiento, "id">) => {
+  const saveMovementLog = async (mov: Omit<Movimiento, "id">): Promise<Movimiento | null> => {
     const isLocalFileMode = typeof window !== "undefined" && window.location.protocol === "file:";
     try {
       const id = `mov-${mov.productoCodigo}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const movData = {
+      const movData: Movimiento = {
         id,
         catalogId: mov.catalogId || activeCatalogId,
         ...mov
       };
-      if (isLocalFileMode) {
-        let stored = localStorage.getItem("offline_movimientos");
-        let list = [];
-        if (stored) {
-          try { list = JSON.parse(stored); } catch (e) {}
-        }
-        list.unshift(movData);
-        localStorage.setItem("offline_movimientos", JSON.stringify(list));
-        window.dispatchEvent(new Event("offline_movimientos_update"));
+      appendMovementsToLocalCache([movData]);
 
-        logSystemEvent(`📦 **Movimiento de Inventario**: Se registró una **${mov.tipoMovimiento}** del producto **${mov.productoNombre}** (Lote: ${mov.lote}, Cantidad: ${mov.cantidad}) por el usuario ${mov.usuario}.`);
-      } else {
+      if (!isLocalFileMode) {
         await setDoc(tenantDoc("movimientos", id, activeFarmaciaId), movData);
-        logSystemEvent(`📦 **Movimiento de Inventario**: Se registró una **${mov.tipoMovimiento}** del producto **${mov.productoNombre}** (Lote: ${mov.lote}, Cantidad: ${mov.cantidad}) por el usuario ${mov.usuario}.`);
       }
+      logSystemEvent(`📦 **Movimiento de Inventario**: Se registró una **${mov.tipoMovimiento}** del producto **${mov.productoNombre}** (Lote: ${mov.lote}, Cantidad: ${mov.cantidad}) por el usuario ${mov.usuario}.`);
+      return movData;
     } catch (err) {
       console.error("Error creating movement log:", err);
+      return null;
     }
   };
 
@@ -2401,12 +2448,9 @@ export default function App() {
 
     try {
       const isLocalFileMode = typeof window !== "undefined" && window.location.protocol === "file:";
-      if (isLocalFileMode) {
-        const storedMovements = localStorage.getItem("offline_movimientos");
-        const localMovements = storedMovements ? JSON.parse(storedMovements) as Movimiento[] : [];
-        localStorage.setItem("offline_movimientos", JSON.stringify([movement, ...localMovements]));
-        window.dispatchEvent(new Event("offline_movimientos_update"));
+      appendMovementsToLocalCache([movement]);
 
+      if (isLocalFileMode) {
         const storedProducts = localStorage.getItem("offline_productos");
         const localProducts = storedProducts ? JSON.parse(storedProducts) as Producto[] : products;
         const updatedProducts = localProducts.filter((product) => product.codigo !== prod.codigo);
@@ -2423,6 +2467,21 @@ export default function App() {
       setSelectedProductCode(null);
       playSound("negative");
       showToast("Producto eliminado y registrado en el historial.");
+
+      emitirNotificacionSistema({
+        sedeId: activeFarmaciaId,
+        tipoEvento: "modificaciones_registros",
+        titulo: `Se eliminó un registro: ${prod.nombre}`,
+        mensaje: `El usuario ${currentUser?.nombre || "Sistema"} eliminó el suministro ${prod.nombre} (${prod.codigo}). Motivo: ${motivo}.`,
+        prioridad: "alta",
+        moduloOrigen: "Suministros",
+        targetTab: "historial",
+        targetRecordId: movementId,
+        targetProductCode: prod.codigo,
+        targetFilter: "Producto eliminado",
+        currentUser,
+        registeredUsers: users
+      }).catch(() => {});
     } catch (err) {
       console.error("Error deleting product:", err);
       showToast("Error al eliminar producto y registrar el motivo en el historial.");
@@ -2524,21 +2583,28 @@ export default function App() {
           };
           const storedMovements = localStorage.getItem("offline_movimientos");
           const movements = storedMovements ? JSON.parse(storedMovements) as Movimiento[] : [];
-          if (checked && difference !== 0) {
-            adjustmentMovement = {
-              id: movementId,
-              productoCodigo: localProduct.codigo,
-              productoNombre: localProduct.nombre,
-              lote: nextLot.numeroLote,
-              cantidad: Math.abs(difference),
-              precio: localLot.precio,
-              tipoMovimiento: "Ajuste",
-              usuario: `${currentUser.nombre} (${currentUser.usuario})`,
-              fecha: nowIso,
-              timestamp: nowTs,
-              catalogId: localProduct.catalogId || activeCatalogId
-            };
-          }
+          adjustmentMovement = {
+            id: movementId,
+            productoCodigo: localProduct.codigo,
+            productoNombre: localProduct.nombre,
+            descripcion: checked
+              ? difference !== 0
+                ? `Ajuste de inventario aplicado en lote ${nextLot.numeroLote} (Diferencia: ${difference > 0 ? `+${difference}` : difference} und.)`
+                : `Lote ${nextLot.numeroLote} verificado y marcado como ajustado (${nextLot.cantidad} und.)`
+              : `Marca de ajuste retirada en lote ${nextLot.numeroLote}`,
+            lote: nextLot.numeroLote,
+            loteFisico: nextLot.loteFisico,
+            cantidad: difference !== 0 ? Math.abs(difference) : Number(nextLot.cantidad || 0),
+            cantidadF: Number(nextLot.cantidadF ?? nextLot.cantidad ?? 0),
+            fechaVencimiento: nextLot.fechaVencimiento,
+            fechaFisica: nextLot.fechaFisica,
+            precio: localLot.precio,
+            tipoMovimiento: "Ajuste",
+            usuario: `${currentUser.nombre} (${currentUser.usuario})`,
+            fecha: nowIso,
+            timestamp: nowTs,
+            catalogId: localProduct.catalogId || activeCatalogId
+          };
 
           const originalMovements = storedMovements;
           try {
@@ -2590,24 +2656,34 @@ export default function App() {
             verificado: nextProduct.verificado,
             updatedAt: nowTs
           });
-          if (checked && difference !== 0) {
-            adjustmentMovement = {
-              id: movementId,
-              productoCodigo: serverProduct.codigo,
-              productoNombre: serverProduct.nombre,
-              lote: nextLot.numeroLote,
-              cantidad: Math.abs(difference),
-              precio: currentLot.precio,
-              tipoMovimiento: "Ajuste",
-              usuario: `${currentUser.nombre} (${currentUser.usuario})`,
-              fecha: nowIso,
-              timestamp: nowTs,
-              catalogId: serverProduct.catalogId || activeCatalogId
-            };
-            transaction.set(tenantDoc("movimientos", movementId, activeFarmaciaId), adjustmentMovement);
-          }
+          adjustmentMovement = {
+            id: movementId,
+            productoCodigo: serverProduct.codigo,
+            productoNombre: serverProduct.nombre,
+            descripcion: checked
+              ? difference !== 0
+                ? `Ajuste de inventario aplicado en lote ${nextLot.numeroLote} (Diferencia: ${difference > 0 ? `+${difference}` : difference} und.)`
+                : `Lote ${nextLot.numeroLote} verificado y marcado como ajustado (${nextLot.cantidad} und.)`
+              : `Marca de ajuste retirada en lote ${nextLot.numeroLote}`,
+            lote: nextLot.numeroLote,
+            loteFisico: nextLot.loteFisico,
+            cantidad: difference !== 0 ? Math.abs(difference) : Number(nextLot.cantidad || 0),
+            cantidadF: Number(nextLot.cantidadF ?? nextLot.cantidad ?? 0),
+            fechaVencimiento: nextLot.fechaVencimiento,
+            fechaFisica: nextLot.fechaFisica,
+            precio: currentLot.precio,
+            tipoMovimiento: "Ajuste",
+            usuario: `${currentUser.nombre} (${currentUser.usuario})`,
+            fecha: nowIso,
+            timestamp: nowTs,
+            catalogId: serverProduct.catalogId || activeCatalogId
+          };
+          transaction.set(tenantDoc("movimientos", movementId, activeFarmaciaId), adjustmentMovement);
           updatedProduct = nextProduct;
         });
+        if (adjustmentMovement) {
+          appendMovementsToLocalCache([adjustmentMovement]);
+        }
       }
 
       if (!updatedProduct) throw new Error("No se pudo confirmar el ajuste del lote.");
@@ -2629,17 +2705,25 @@ export default function App() {
         ));
       }
       if (adjustmentMovement) {
-        logSystemEvent(`📦 **Ajuste de Inventario**: ${sourceProduct.nombre}, lote ${adjustmentMovement.lote}, cantidad ajustada ${adjustmentMovement.cantidad} por ${currentUser.nombre}.`);
+        const opCode = movementId.slice(-6).toUpperCase();
+        logSystemEvent(`📦 **Ajuste de Inventario (#${opCode})**: ${sourceProduct.nombre}, lote ${adjustmentMovement.lote}, cantidad ${adjustmentMovement.cantidad} por ${currentUser.nombre}.`);
         playSound("positive");
-        showToast(`Lote ${adjustmentMovement.lote} ajustado y guardado. Se registró el movimiento de inventario.`);
+        showToast(
+          checked
+            ? `Ajuste realizado correctamente en lote ${adjustmentMovement.lote} (Operación #${opCode}).`
+            : `Marca «Ajustado» retirada en lote ${adjustmentMovement.lote} (Operación #${opCode}).`
+        );
         emitirNotificacionSistema({
           sedeId: activeFarmaciaId,
           tipoEvento: "ajustes_inventario",
-          titulo: `Ajuste de Inventario: ${sourceProduct.nombre}`,
-          mensaje: `Se aplicó un ajuste en el lote ${adjustmentMovement.lote} (${adjustmentMovement.cantidad} und.) por ${currentUser.nombre}.`,
-          moduloOrigen: "Suministros",
-          targetTab: "inventory",
+          titulo: "Ajuste realizado correctamente",
+          mensaje: `Se realizó un ajuste en la operación #${opCode}: ${sourceProduct.nombre} (Lote ${adjustmentMovement.lote}, ${adjustmentMovement.cantidad} und.) por ${currentUser.nombre}.`,
+          prioridad: "alta",
+          moduloOrigen: "Suministros • Ajustes",
+          targetTab: "historial",
+          targetRecordId: adjustmentMovement.id,
           targetProductCode: sourceProduct.codigo,
+          targetFilter: "Ajuste",
           currentUser,
           registeredUsers: users
         }).catch(() => {});
@@ -2741,27 +2825,98 @@ export default function App() {
     const prod = products.find((p) => p.codigo === selectedProductCode);
     if (!prod) return;
 
-    // Detect adjustments (differences in quantity) to log them
+    // Detect adjustments and modifications across lots and fields to log them in Movimientos y Operaciones
     const adjustments: Omit<Movimiento, "id">[] = [];
+    const userLabel = currentUser ? `${currentUser.nombre} (${currentUser.usuario})` : "Sistema";
+    const nowIso = new Date().toISOString();
+    const nowTs = Date.now();
+
     editLotes.forEach((l) => {
       const orig = prod.lotes.find((ol) => ol.id === l.id);
       if (orig) {
-        const diff = Number(l.cantidad || 0) - Number(orig.cantidad || 0);
-        if (diff !== 0) {
+        const diffSys = Number(l.cantidad || 0) - Number(orig.cantidad || 0);
+        const diffFis = Number(l.cantidadF ?? l.cantidad ?? 0) - Number(orig.cantidadF ?? orig.cantidad ?? 0);
+        const lotChanged =
+          diffSys !== 0 ||
+          diffFis !== 0 ||
+          Number(l.precio || 0) !== Number(orig.precio || 0) ||
+          String(l.numeroLote || "") !== String(orig.numeroLote || "") ||
+          String(l.loteFisico || "") !== String(orig.loteFisico || "") ||
+          String(l.fechaVencimiento || "") !== String(orig.fechaVencimiento || "") ||
+          String(l.fechaFisica || "") !== String(orig.fechaFisica || "");
+
+        if (lotChanged) {
+          const detallesCambio: string[] = [];
+          if (diffSys !== 0) detallesCambio.push(`Cant. Sistema: ${orig.cantidad} → ${l.cantidad}`);
+          if (diffFis !== 0) detallesCambio.push(`Cant. Física: ${orig.cantidadF ?? orig.cantidad} → ${l.cantidadF ?? l.cantidad}`);
+          if (Number(l.precio || 0) !== Number(orig.precio || 0)) detallesCambio.push(`Precio: RD$ ${orig.precio} → RD$ ${l.precio}`);
+          if (String(l.fechaVencimiento || "") !== String(orig.fechaVencimiento || "")) detallesCambio.push(`Vence: ${orig.fechaVencimiento} → ${l.fechaVencimiento}`);
+          if (String(l.loteFisico || "") !== String(orig.loteFisico || "")) detallesCambio.push(`Ubicación/Lote F: ${orig.loteFisico || "—"} → ${l.loteFisico || "—"}`);
+
           adjustments.push({
             productoCodigo: prod.codigo,
-            productoNombre: prod.nombre,
+            productoNombre: editName.trim() || prod.nombre,
+            descripcion: `Ajuste / modificación en lote ${l.numeroLote}: ${detallesCambio.join(" • ") || "Datos actualizados"}`,
             lote: l.numeroLote,
-            cantidad: Math.abs(diff),
+            loteFisico: l.loteFisico,
+            cantidad: diffSys !== 0 ? Math.abs(diffSys) : diffFis !== 0 ? Math.abs(diffFis) : Number(l.cantidad || 0),
+            cantidadF: Number(l.cantidadF ?? l.cantidad ?? 0),
+            fechaVencimiento: l.fechaVencimiento,
+            fechaFisica: l.fechaFisica,
             precio: l.precio,
             tipoMovimiento: "Ajuste",
-            usuario: currentUser ? `${currentUser.nombre} (${currentUser.usuario})` : "Sistema",
-            fecha: new Date().toISOString(),
-            timestamp: Date.now()
+            usuario: userLabel,
+            fecha: nowIso,
+            timestamp: nowTs,
+            catalogId: prod.catalogId || activeCatalogId
           });
         }
       }
     });
+
+    // Detect deleted lots
+    prod.lotes.forEach((origLot) => {
+      if (!editLotes.some((el) => el.id === origLot.id)) {
+        adjustments.push({
+          productoCodigo: prod.codigo,
+          productoNombre: editName.trim() || prod.nombre,
+          descripcion: `Eliminación de lote ${origLot.numeroLote} (${origLot.cantidad} und.)`,
+          lote: origLot.numeroLote,
+          loteFisico: origLot.loteFisico,
+          cantidad: Number(origLot.cantidad || 0),
+          cantidadF: Number(origLot.cantidadF ?? origLot.cantidad ?? 0),
+          fechaVencimiento: origLot.fechaVencimiento,
+          precio: origLot.precio,
+          tipoMovimiento: "Ajuste",
+          usuario: userLabel,
+          fecha: nowIso,
+          timestamp: nowTs,
+          catalogId: prod.catalogId || activeCatalogId
+        });
+      }
+    });
+
+    // If product name or description changed without lot changes, also log the record modification
+    if (
+      adjustments.length === 0 &&
+      ((editName.trim() && editName.trim() !== prod.nombre) ||
+        editDesc.trim() !== (prod.descripcion || ""))
+    ) {
+      const firstLot = editLotes[0];
+      adjustments.push({
+        productoCodigo: prod.codigo,
+        productoNombre: editName.trim() || prod.nombre,
+        descripcion: `Modificación de ficha de suministro (${prod.nombre} → ${editName.trim() || prod.nombre})`,
+        lote: firstLot?.numeroLote || "GENERAL",
+        cantidad: editLotes.reduce((s, l) => s + Number(l.cantidad || 0), 0),
+        precio: firstLot?.precio || 0,
+        tipoMovimiento: "Ajuste",
+        usuario: userLabel,
+        fecha: nowIso,
+        timestamp: nowTs,
+        catalogId: prod.catalogId || activeCatalogId
+      });
+    }
 
     const productWithoutLegacyImages = { ...prod };
     delete productWithoutLegacyImages.imagen;
@@ -2777,8 +2932,10 @@ export default function App() {
 
     try {
       await saveProductDoc(updatedProduct);
+      let lastCreatedMovement: Movimiento | null = null;
       for (const adj of adjustments) {
-        await saveMovementLog(adj);
+        const created = await saveMovementLog(adj);
+        if (created) lastCreatedMovement = created;
       }
 
       setSelectedProductCode(null);
@@ -2790,18 +2947,33 @@ export default function App() {
         return orig && Number(orig.precio || 0) !== Number(l.precio || 0);
       });
 
+      const opRefCode = lastCreatedMovement
+        ? lastCreatedMovement.id.slice(-6).toUpperCase()
+        : updatedProduct.codigo;
+
       emitirNotificacionSistema({
         sedeId: activeFarmaciaId,
-        tipoEvento: priceChanged ? "cambios_precios" : adjustments.length > 0 ? "ajustes_inventario" : "cambios_productos",
-        titulo: priceChanged
-          ? `Cambio de Precio: ${updatedProduct.nombre}`
+        tipoEvento: priceChanged
+          ? "cambios_precios"
           : adjustments.length > 0
-          ? `Ajuste de Existencias: ${updatedProduct.nombre}`
-          : `Producto Actualizado: ${updatedProduct.nombre}`,
-        mensaje: `El suministro ${updatedProduct.nombre} (${updatedProduct.codigo}) fue actualizado por ${currentUser?.nombre || "Sistema"}.`,
+          ? "ajustes_inventario"
+          : "modificaciones_registros",
+        titulo:
+          adjustments.length > 0
+            ? "Ajuste realizado correctamente"
+            : priceChanged
+            ? `Cambio de Precio: ${updatedProduct.nombre}`
+            : `Se modificó un registro: ${updatedProduct.nombre}`,
+        mensaje:
+          adjustments.length > 0
+            ? `Se realizó un ajuste en la operación #${opRefCode} (${updatedProduct.nombre} • ${adjustments[0].descripcion || "Inventario actualizado"}) por ${currentUser?.nombre || "Sistema"}.`
+            : `El suministro ${updatedProduct.nombre} (${updatedProduct.codigo}) fue actualizado por ${currentUser?.nombre || "Sistema"}.`,
+        prioridad: adjustments.length > 0 ? "alta" : "normal",
         moduloOrigen: "Suministros",
-        targetTab: "inventory",
+        targetTab: lastCreatedMovement ? "historial" : "inventory",
+        targetRecordId: lastCreatedMovement?.id,
         targetProductCode: updatedProduct.codigo,
+        targetFilter: lastCreatedMovement ? "Ajuste" : undefined,
         currentUser,
         registeredUsers: users
       }).catch(() => {});
@@ -3246,6 +3418,7 @@ export default function App() {
           });
         }
 
+        const createdMovementsBatch: Movimiento[] = [];
         for (const item of pendingEntryItems) {
           const movId = `mov-${item.codigo}-${nowTs}-${Math.random().toString(36).slice(2, 6)}`;
           const movData: Movimiento = {
@@ -3279,9 +3452,11 @@ export default function App() {
                 }
               : {})
           };
+          createdMovementsBatch.push(movData);
           batch.set(tenantDoc("movimientos", movId, activeFarmaciaId), movData);
         }
 
+        appendMovementsToLocalCache(createdMovementsBatch);
         await batch.commit();
         logSystemEvent(`📦 **Movimiento de Inventario**: Se registró una **Entrada** de ${pendingEntryItems.length} producto(s) bajo la factura **${cleanInvoiceNum}**${shouldRegister606 ? ` (NCF 606: **${cleanNcfCompra}**)` : ""} por el usuario ${userLabel}.`);
       }
@@ -3504,6 +3679,9 @@ export default function App() {
     try {
       if (isLocalFileMode) {
         // 1. Process products and update React state directly
+        const nowTs = Date.now();
+        const nowIso = new Date(nowTs).toISOString();
+        const userLabel = currentUser ? `${currentUser.nombre} (${currentUser.usuario})` : "Sistema";
         const updatedProducts = products.map((p) => {
           const matchingItems = orderItems.filter((item) => item.productCode === p.codigo);
           if (matchingItems.length > 0) {
@@ -3518,11 +3696,33 @@ export default function App() {
                 return l;
               });
             }
-            return { ...p, lotes: nextLotes, verificado: false, updatedAt: Date.now() };
+            return { ...p, lotes: nextLotes, verificado: false, updatedAt: nowTs };
           }
           return p;
         });
         setProducts(updatedProducts);
+        const createdLocalMovs: Movimiento[] = orderItems.map((item) => ({
+          id: `mov-${item.productCode}-${nowTs}-${Math.random().toString(36).slice(2, 6)}`,
+          productoCodigo: item.productCode,
+          productoNombre: item.nombre,
+          lote: item.loteNumero,
+          cantidad: item.cantidadAprobada,
+          cantidadF: item.cantidadAprobada,
+          precio: item.precio,
+          tipoMovimiento: "Salida",
+          usuario: userLabel,
+          fecha: nowIso,
+          timestamp: nowTs,
+          catalogId: orderCatalogId || activeCatalogId,
+          ...(consumoMeta
+            ? {
+                departamentoDestino: consumoMeta.departamentoNombre,
+                responsableDestino: consumoMeta.responsable.nombre,
+                tipoConsumo: consumoMeta.tipoConsumo.nombre
+              }
+            : {})
+        }));
+        appendMovementsToLocalCache(createdLocalMovs);
       } else {
         // 2. Validación e integridad transaccional en el servidor (Firestore runTransaction)
         // Evita registros con cantidades superiores a las disponibles incluso ante solicitudes simultáneas
@@ -3530,6 +3730,7 @@ export default function App() {
         const nowTs = Date.now();
         const nowIso = new Date(nowTs).toISOString();
         const userLabel = currentUser ? `${currentUser.nombre} (${currentUser.usuario})` : "Sistema";
+        const createdOrderMovements: Movimiento[] = [];
 
         await runTransaction(db, async (transaction) => {
           // Leer documentos actuales desde el servidor dentro de la transacción
@@ -3607,9 +3808,11 @@ export default function App() {
                   }
                 : {})
             };
+            createdOrderMovements.push(mov);
             transaction.set(movRef, mov);
           }
         });
+        appendMovementsToLocalCache(createdOrderMovements);
       }
 
       // 3. Registrar automáticamente el Consumo vinculado al Pedido sin descontar el inventario dos veces
@@ -4298,6 +4501,8 @@ export default function App() {
                 activeCatalogId={activeCatalogId}
                 currentUser={currentUser}
                 catalogos={catalogos}
+                initialSelectedMovementId={selectedMovementIdFromNotif}
+                initialFilterType={selectedMovementFilterFromNotif}
               />
             )}
 
@@ -4779,6 +4984,65 @@ export default function App() {
             <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[60] w-[92vw] sm:w-auto max-w-md bg-slate-900 text-white text-xs sm:text-sm font-extrabold px-4 py-3.5 sm:px-5 rounded-2xl shadow-2xl border border-slate-700 flex items-center gap-2.5 anim-toast">
               <CheckCircle2 className="w-4.5 h-4.5 text-emerald-400 shrink-0" />
               <span className="leading-snug">{toastMessage}</span>
+            </div>
+          )}
+
+          {/* Notificación Push Flotante en Tiempo Real (Estilo Facebook / WhatsApp) */}
+          {facebookToastNotif && (
+            <div className="fixed top-4 right-3 sm:right-5 z-[75] w-[94vw] sm:w-96 bg-white rounded-2xl shadow-2xl border border-slate-200/95 overflow-hidden anim-pop-in">
+              <div className="bg-gradient-to-r from-blue-600 to-teal-600 px-3.5 py-2 flex items-center justify-between text-white">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-2 h-2 rounded-full bg-emerald-300 animate-ping shrink-0" />
+                  <span className="text-[10px] font-black uppercase tracking-wider truncate">
+                    Notificación Push • {facebookToastNotif.moduloOrigen || "Sistema"}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-[10px] font-bold text-blue-100">
+                    {new Date(facebookToastNotif.timestamp || Date.now()).toLocaleTimeString("es-DO", {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                      hour12: true
+                    })}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setFacebookToastNotif(null)}
+                    className="p-0.5 rounded-lg hover:bg-white/20 text-white/90 transition cursor-pointer"
+                    title="Cerrar notificación"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div
+                onClick={() => {
+                  const target = facebookToastNotif;
+                  setFacebookToastNotif(null);
+                  handleNavigateFromNotification(target);
+                }}
+                className="p-3.5 hover:bg-slate-50 transition cursor-pointer flex items-start gap-3"
+              >
+                <div className="w-10 h-10 rounded-full bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-700 font-black text-xs shrink-0 shadow-2xs">
+                  <Bell className="w-5 h-5 text-blue-600" />
+                </div>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="text-xs sm:text-[13px] font-black text-slate-900 leading-snug">
+                    {facebookToastNotif.titulo}
+                  </p>
+                  <p className="text-[11px] sm:text-xs font-medium text-slate-600 leading-relaxed line-clamp-3">
+                    {facebookToastNotif.mensaje}
+                  </p>
+                  <div className="pt-1 flex items-center justify-between text-[10px] font-bold text-slate-400">
+                    <span className="truncate">
+                      Por: <strong className="text-slate-700">{facebookToastNotif.usuarioOrigenNombre || "Sistema"}</strong>
+                    </span>
+                    <span className="text-blue-600 font-extrabold shrink-0">
+                      Ver detalle →
+                    </span>
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 
