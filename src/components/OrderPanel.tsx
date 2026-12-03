@@ -25,6 +25,7 @@ import {
 import { exportOrderToPDF, exportOrderToWord } from "../utils/exportUtils";
 import { isLotExpiredWithStock } from "../utils/inventoryStatus";
 import {
+  getEffectivePhysicalStock,
   getPersonalPorDepartamento,
   getResponsablesTitularesPorDepartamento,
   loadLocalResponsables,
@@ -972,10 +973,10 @@ export default function OrderPanel({
                   >
                     <option value="">-- Elige lote disponible --</option>
                     {targetProduct.lotes
-                      .filter((l) => Math.max(Number(l.cantidad || 0), Number(l.cantidadF || 0)) > 0)
+                      .filter((l) => Math.max(Number(l.cantidad || 0), getEffectivePhysicalStock(l)) > 0)
                       .map((l) => {
                         const sisQty = Number(l.cantidad || 0);
-                        const fisQty = Number(l.cantidadF || 0);
+                        const fisQty = getEffectivePhysicalStock(l);
                         const daysTo = getDaysToExpiration(l.fechaVencimiento);
                         let prefix = "🟢";
                         let suffix = "";
@@ -1005,7 +1006,7 @@ export default function OrderPanel({
                     .filter((it) => it.productCode === targetProduct.codigo && it.loteId === selectedLotObj.id)
                     .reduce((sum, it) => sum + Number(it.cantidadAprobada || 0), 0);
                   const rawSistema = Number(selectedLotObj.cantidad || 0);
-                  const rawFisico = Number(selectedLotObj.cantidadF || 0);
+                  const rawFisico = getEffectivePhysicalStock(selectedLotObj);
                   const availSistema = Math.max(0, rawSistema - alreadyInOrderQty);
                   const availFisico = Math.max(0, rawFisico - alreadyInOrderQty);
                   const maxAvailable = Math.min(availSistema, availFisico);

@@ -17,9 +17,18 @@ import {
   buscarDepartamentosInteligente,
   crearDepartamentoSinDuplicados,
   renombrarDepartamentoYAsociaciones,
-  withFirestoreTimeout
+  withFirestoreTimeout,
+  getEffectivePhysicalStock,
+  getEffectiveLotAvailableStock
 } from "./consumosUtils";
-import { Producto, RegistroConsumo } from "../types";
+import {
+  Producto,
+  RegistroConsumo,
+  Usuario,
+  getModulePermission,
+  canUserEditModule,
+  isModuleViewOnly
+} from "../types";
 
 function createMockInventory(): Producto[] {
   return [
@@ -1012,4 +1021,95 @@ test("16. Protección anti-bloqueo (withFirestoreTimeout) cuando Firestore exced
   assert.equal(timedOutCode, "deadline-exceeded", "Debe cortar la espera con código deadline-exceeded sin bloquear la aplicación");
   assert.ok(elapsed < 1000, "Debe liberar el botón de guardado rápidamente sin quedarse en 'Guardando...'");
 });
+
+test("17. Flujo completo de salida de productos en Consumos para usuario Ivelyn y otros roles (incluyendo lotes con cantidad > 0 y cantidadF === 0 no ajustados)", () => {
+  const ivelynUser: Usuario = {
+    id: "user-ivelyn",
+    nombre: "Lic. Ivelyn",
+    usuario: "ivelyn",
+    contrasenaHash: "hash",
+    rol: "Administrador",
+    departamento: "Almacén y Suministro",
+    estado: "Activo",
+    updatedAt: Date.now(),
+    modulos: ["inventory", "validacion", "consumos", "carga_masiva", "solicitudes", "historial", "notificaciones", "usuarios", "configuracion"],
+    // Incluso si existiera un registro antiguo con permisosModulos.consumos = "visualizar", al ser Administrador debe tener edición
+    permisosModulos: {
+      consumos: "visualizar"
+    }
+  };
+
+  assert.equal(getModulePermission(ivelynUser, "consumos"), "editar");
+  assert.equal(canUserEditModule(ivelynUser, "consumos"), true);
+  assert.equal(isModuleViewOnly(ivelynUser, "consumos"), false);
+
+  // Producto con lote importado o inicial donde cantidad = 60 pero cantidadF = 0 (aún sin conteo físico separado)
+  const legacyProduct: Producto = {
+    codigo: "INS-505",
+    nombre: "Jeringuilla Desechable 5ml",
+    descripcion: "Caja x 100 unidades",
+    updatedAt: Date.now(),
+    lotes: [
+      {
+        id: "lote-legacy-1",
+        numeroLote: "JER-2026",
+        fechaVencimiento: "2028-05-01",
+        cantidad: 60,
+        cantidadF: 0,
+        precio: 8.5,
+        articuloAjustado: false
+      }
+    ]
+  };
+
+  assert.equal(getEffectivePhysicalStock(legacyProduct.lotes[0]), 60);
+  assert.equal(getEffectiveLotAvailableStock(legacyProduct.lotes[0]), 60);
+
+  const responsables = getDefaultResponsables("principal");
+  const tipos = getDefaultTiposConsumo("principal");
+  const licIris = responsables.find((r) => r.nombre === "Lic. Iris Aybar")!;
+  const tipoInterno = tipos.find((t) => t.categoria === "Interno")!;
+
+  const resIvelyn = procesarConsumoEnMemoria({
+    sedeId: "principal",
+    sedeNombre: "Sede Principal",
+    departamentoId: licIris.departamentoId,
+    departamentoNombre: "Enfermería",
+    responsable: licIris,
+    tipoConsumo: tipoInterno,
+    catalogId: "default-cat",
+    catalogNombre: "Medicamentos e Insumos",
+    usuarioRegistro: `${ivelynUser.nombre} (${ivelynUser.usuario})`,
+    usuarioRegistroId: ivelynUser.id,
+    rolUsuarioRegistro: ivelynUser.rol,
+    esAdmin: true,
+    productosActuales: [legacyProduct],
+    consumosActuales: [],
+    items: [
+      {
+        id: "item-ivelyn-1",
+        productoCodigo: "INS-505",
+        productoNombre: "Jeringuilla Desechable 5ml",
+        catalogId: "default-cat",
+        loteId: "lote-legacy-1",
+        numeroLote: "JER-2026",
+        fechaVencimiento: "2028-05-01",
+        cantidadEntregada: 15,
+        precioUnitario: 8.5,
+        subtotal: 127.5
+      }
+    ]
+  });
+
+  assert.equal(resIvelyn.exito, true, "El consumo de Ivelyn debe procesarse y guardarse sin bloquearse");
+  assert.ok(resIvelyn.consumo);
+  assert.equal(resIvelyn.consumo.usuarioRegistro, "Lic. Ivelyn (ivelyn)");
+  assert.equal(resIvelyn.productosActualizados[0].lotes[0].cantidad, 45);
+  assert.equal(resIvelyn.productosActualizados[0].lotes[0].cantidadF, 45);
+  assert.equal(resIvelyn.movimientosGenerados.length, 1);
+  assert.equal(resIvelyn.movimientosGenerados[0].tipoMovimiento, "Salida");
+  assert.equal(resIvelyn.movimientosGenerados[0].cantidad, 15);
+  assert.equal(resIvelyn.movimientosGenerados[0].departamentoDestino, "Enfermería");
+});
+
 

@@ -111,6 +111,18 @@ function buildNotificationOptions(payload) {
   };
 }
 
+function showNotificationSafe(title, options) {
+  return self.registration.showNotification(title, options).catch(() => {
+    return self.registration.showNotification(title, {
+      body: options.body,
+      icon: options.icon,
+      badge: options.badge,
+      tag: options.tag,
+      data: options.data
+    });
+  });
+}
+
 self.addEventListener('push', (event) => {
   let payload = {
     title: 'Control de Stock',
@@ -137,7 +149,7 @@ self.addEventListener('push', (event) => {
   }
 
   const options = buildNotificationOptions(payload);
-  event.waitUntil(self.registration.showNotification(payload.title, options));
+  event.waitUntil(showNotificationSafe(payload.title, options));
 });
 
 self.addEventListener('notificationclick', (event) => {
@@ -206,7 +218,7 @@ self.addEventListener('message', (event) => {
     const p = event.data.payload;
     const title = p.title || p.titulo || 'Control de Stock';
     const options = buildNotificationOptions(p);
-    event.waitUntil(self.registration.showNotification(title, options));
+    event.waitUntil(showNotificationSafe(title, options));
   }
 });
 

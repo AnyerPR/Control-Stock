@@ -1053,12 +1053,47 @@ export async function subscribeCurrentDeviceToPush(
       const publicKey = String(vapidJson?.publicKey || "").trim();
 
       if (publicKey) {
+        const expectedServerKey = urlBase64ToUint8Array(publicKey);
         let sub = await reg.pushManager.getSubscription();
+        if (sub) {
+          // Verificar si la suscripción existente fue creada con otra llave pública VAPID
+          try {
+            const existingKeyBuf = sub.options?.applicationServerKey;
+            if (existingKeyBuf) {
+              const existingArr = new Uint8Array(existingKeyBuf);
+              let mismatch = existingArr.length !== expectedServerKey.length;
+              if (!mismatch) {
+                for (let i = 0; i < existingArr.length; i++) {
+                  if (existingArr[i] !== expectedServerKey[i]) {
+                    mismatch = true;
+                    break;
+                  }
+                }
+              }
+              if (mismatch) {
+                await sub.unsubscribe();
+                sub = null;
+              }
+            }
+          } catch {}
+        }
         if (!sub) {
-          sub = await reg.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey: urlBase64ToUint8Array(publicKey)
-          });
+          try {
+            sub = await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: expectedServerKey
+            });
+          } catch {
+            // Si falló por suscripción previa incompatible, desuscribir y reintentar
+            const oldSub = await reg.pushManager.getSubscription();
+            if (oldSub) {
+              await oldSub.unsubscribe();
+            }
+            sub = await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: expectedServerKey
+            });
+          }
         }
         const subJson = sub.toJSON();
         endpoint = subJson.endpoint || sub.endpoint || "";
@@ -1150,6 +1185,23 @@ export async function subscribeCurrentDeviceToPush(
   };
 }
 
+/**
+ * Sincroniza silenciosamente la suscripción Web Push del dispositivo actual al iniciar sesión
+ * o recuperar el foco, siempre que el navegador ya tenga Notification.permission === "granted".
+ * Garantiza que el servidor siempre tenga el endpoint y llaves p256dh/auth vigentes para enviar
+ * notificaciones cuando la aplicación esté cerrada o en segundo plano.
+ */
+export async function syncPushSubscriptionInBackground(
+  user: User | null | undefined,
+  sedeId = "principal"
+): Promise<void> {
+  if (!user || typeof window === "undefined" || !("Notification" in window)) return;
+  if (Notification.permission !== "granted") return;
+  try {
+    await subscribeCurrentDeviceToPush(user, sedeId);
+  } catch {}
+}
+
 export async function unsubscribeDeviceFromPush(
   deviceId: string,
   userId: string,
@@ -1238,6 +1290,16 @@ export async function triggerLocalServiceWorkerNotification(payload: {
   if (typeof window === "undefined" || !("Notification" in window)) return false;
   if (Notification.permission !== "granted") return false;
 
+  const formattedHour = new Date().toLocaleTimeString("es-DO", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true
+  });
+  const bodyWithTime = payload.body.includes("🕒")
+    ? payload.body
+    : `${payload.body}\n🕒 ${formattedHour}`;
+  const deterministicTag = `notif-${payload.notificationId || Date.now()}`;
+
   try {
     if ("serviceWorker" in navigator) {
       const reg = await navigator.serviceWorker.ready;
@@ -1246,16 +1308,18 @@ export async function triggerLocalServiceWorkerNotification(payload: {
           type: "SHOW_LOCAL_PUSH",
           payload: {
             ...payload,
-            tag: `notif-${payload.notificationId || Date.now()}`
+            body: bodyWithTime,
+            formattedTime: formattedHour,
+            tag: deterministicTag
           }
         });
         return true;
       }
       await reg.showNotification(payload.title, {
-        body: payload.body,
-        icon: "/icons/icon-192.png",
-        badge: "/icons/icon-192.png",
-        tag: `notif-${payload.notificationId || Date.now()}`,
+        body: bodyWithTime,
+        icon: "/pwa-192x192.png",
+        badge: "/favicon.png",
+        tag: deterministicTag,
         data: payload
       });
       return true;
@@ -1264,8 +1328,9 @@ export async function triggerLocalServiceWorkerNotification(payload: {
 
   try {
     new Notification(payload.title, {
-      body: payload.body,
-      icon: "/icons/icon-192.png"
+      body: bodyWithTime,
+      icon: "/pwa-192x192.png",
+      tag: deterministicTag
     });
     return true;
   } catch {
@@ -1278,6 +1343,9 @@ export async function sendTestPushNotification(
   sedeId = "principal",
   deviceId?: string
 ): Promise<{ ok: boolean; message: string }> {
+  // Sincronizar suscripción actual antes de enviar la prueba
+  await syncPushSubscriptionInBackground(user, sedeId);
+
   // 1. Disparar Push real desde el servidor Web Push (RFC 8291)
   let serverSent = 0;
   try {
@@ -1522,6 +1590,9 @@ export async function emitirNotificacionSistema(
   saveLocalNotificationsStream(sedeId, nextList);
   if (params.onLocalStreamUpdate) {
     params.onLocalStreamUpdate(nextList);
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("notificacion_emitida", { detail: notif }));
   }
 
   // 2. Persistir en Firestore bajo "configuracion/notificaciones_stream" para sincronización en tiempo real entre clientes conectados

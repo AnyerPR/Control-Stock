@@ -622,6 +622,7 @@ export function getModulePermission(
 ): NivelPermisoModulo {
   if (!user) return "visualizar";
   if (moduleId === "dashboard" || moduleId === "notificaciones") return "editar";
+  if (user.rol === "Administrador") return "editar";
   const explicit = user.permisosModulos?.[moduleId];
   if (explicit === "visualizar" || explicit === "editar") {
     return explicit;

@@ -1462,7 +1462,7 @@ export function validateConsumoOperation(input: ValidacionConsumoInput): Validac
           continue;
         }
         const stockSistema = Number(lot.cantidad || 0);
-        const stockFisico = lot.cantidadF !== undefined ? Number(lot.cantidadF) : stockSistema;
+        const stockFisico = getEffectivePhysicalStock(lot);
         const disponibleReal = Math.min(stockSistema, stockFisico);
 
         if (entry.totalCantidad > stockSistema || entry.totalCantidad > stockFisico) {
@@ -1478,6 +1478,37 @@ export function validateConsumoOperation(input: ValidacionConsumoInput): Validac
     valido: errores.length === 0,
     errores
   };
+}
+
+/**
+ * Calcula la existencia física efectiva de un lote.
+ * Si un lote tiene `cantidad > 0` pero `cantidadF === 0` y no ha sido marcado como `articuloAjustado`,
+ * significa que aún no ha pasado por un conteo físico separado y su stock disponible equivale al del sistema.
+ */
+export function getEffectivePhysicalStock(lot: {
+  cantidad?: number;
+  cantidadF?: number;
+  articuloAjustado?: boolean;
+} | null | undefined): number {
+  if (!lot) return 0;
+  const sis = Number(lot.cantidad || 0);
+  if (lot.cantidadF === undefined || lot.cantidadF === null) return sis;
+  const fis = Number(lot.cantidadF);
+  if (fis === 0 && sis > 0 && !lot.articuloAjustado) {
+    return sis;
+  }
+  return fis;
+}
+
+export function getEffectiveLotAvailableStock(lot: {
+  cantidad?: number;
+  cantidadF?: number;
+  articuloAjustado?: boolean;
+} | null | undefined): number {
+  if (!lot) return 0;
+  const sis = Number(lot.cantidad || 0);
+  const fis = getEffectivePhysicalStock(lot);
+  return Math.max(0, Math.min(sis, fis));
 }
 
 /**
@@ -1694,12 +1725,12 @@ export function procesarConsumoEnMemoria(params: {
           throw new Error(`Lote ${item.numeroLote} no encontrado al descontar stock.`);
         }
         const sis = Number(targetLot.cantidad || 0);
-        const fis = targetLot.cantidadF !== undefined ? Number(targetLot.cantidadF) : sis;
+        const fis = getEffectivePhysicalStock(targetLot);
         if (item.cantidadEntregada > sis || item.cantidadEntregada > fis) {
           throw new Error(`Stock insuficiente en lote ${targetLot.numeroLote} de ${targetProd.nombre}.`);
         }
         targetLot.cantidad = sis - item.cantidadEntregada;
-        targetLot.cantidadF = fis - item.cantidadEntregada;
+        targetLot.cantidadF = Math.max(0, fis - item.cantidadEntregada);
         targetProd.verificado = false;
         targetProd.updatedAt = nowTs;
 
@@ -1851,23 +1882,29 @@ export async function registrarConsumoAtomico(params: {
     };
   }
 
-  const isLocalFileMode = typeof window !== "undefined" && window.location.protocol === "file:";
-
-  if (isLocalFileMode) {
+  const syncLocalConsumoCache = () => {
     saveLocalConsumos(memResult.consumosActualizados, tenant);
     if (descontar && typeof window !== "undefined" && window.localStorage) {
       try {
         localStorage.setItem("offline_productos", JSON.stringify(memResult.productosActualizados));
         const rawMovs = localStorage.getItem("offline_movimientos");
         const movList: Movimiento[] = rawMovs ? JSON.parse(rawMovs) : [];
-        localStorage.setItem(
-          "offline_movimientos",
-          JSON.stringify([...memResult.movimientosGenerados, ...movList])
-        );
+        const newIds = new Set(memResult.movimientosGenerados.map((m) => m.id));
+        const mergedMovs = [
+          ...memResult.movimientosGenerados,
+          ...movList.filter((m) => m && !newIds.has(m.id))
+        ].slice(0, 500);
+        localStorage.setItem("offline_movimientos", JSON.stringify(mergedMovs));
         window.dispatchEvent(new Event("offline_productos_update"));
         window.dispatchEvent(new Event("offline_movimientos_update"));
       } catch {}
     }
+  };
+
+  const isLocalFileMode = typeof window !== "undefined" && window.location.protocol === "file:";
+
+  if (isLocalFileMode) {
+    syncLocalConsumoCache();
     return {
       exito: true,
       consumo: memResult.consumo,
@@ -1911,7 +1948,7 @@ export async function registrarConsumoAtomico(params: {
               throw new Error(`Lote "${item.numeroLote}" de "${item.productoNombre}" no encontrado en el servidor.`);
             }
             const serverSis = Number(targetLot.cantidad || 0);
-            const serverFis = targetLot.cantidadF !== undefined ? Number(targetLot.cantidadF) : serverSis;
+            const serverFis = getEffectivePhysicalStock(targetLot);
             const reqQty = Number(item.cantidadEntregada || 0);
 
             if (reqQty <= 0 || reqQty > serverSis || reqQty > serverFis) {
@@ -1921,7 +1958,7 @@ export async function registrarConsumoAtomico(params: {
             }
 
             targetLot.cantidad = serverSis - reqQty;
-            targetLot.cantidadF = serverFis - reqQty;
+            targetLot.cantidadF = Math.max(0, serverFis - reqQty);
           }
 
           // Persistir productos actualizados
@@ -1976,8 +2013,8 @@ export async function registrarConsumoAtomico(params: {
       );
     }
 
-    // Sincronizar copia local para respuesta inmediata en UI y reportes
-    saveLocalConsumos(memResult.consumosActualizados, tenant);
+    // Sincronizar copia local de consumos, productos y movimientos para respuesta inmediata en UI y reportes
+    syncLocalConsumoCache();
 
     return {
       exito: true,

@@ -58,17 +58,21 @@ import Sidebar from "./components/Sidebar";
 import { NotificacionesPanel } from "./components/NotificacionesPanel";
 import {
   createDefaultPreferenciasUsuario,
+  detectCurrentDeviceInfo,
   emitirNotificacionSistema,
   loadLocalNotificationsStream,
   loadUserNotificationPreferences,
   marcarNotificacionLeida,
   saveLocalNotificationsStream,
-  shouldUserReceiveNotification
+  shouldUserReceiveNotification,
+  syncPushSubscriptionInBackground,
+  triggerLocalServiceWorkerNotification
 } from "./utils/notificacionesUtils";
 import {
   deduplicateDepartamentosList,
   formatDepartamentoNombre,
   getCanonicalDepartamentoId,
+  getEffectivePhysicalStock,
   loadLocalConsumos,
   mergeDepartamentosSinDuplicados,
   normalizeTextToken,
@@ -532,25 +536,49 @@ export default function App() {
   const shownFacebookToastIdsRef = useRef<Set<string>>(new Set());
   const inventoryAlertCacheRef = useRef<Set<string>>(new Set());
 
-  // Cargar preferencias individuales cuando cambia el usuario o la sede
+  const knownRemoteNotifIdsRef = useRef<Set<string>>(new Set());
+  const initialNotifLoadDoneRef = useRef<boolean>(false);
+
+  // Cargar preferencias individuales y sincronizar suscripción Web Push en segundo plano cuando cambia el usuario o la sede
   useEffect(() => {
     if (!currentUser) return;
     let mounted = true;
     loadUserNotificationPreferences(currentUser.id, activeFarmaciaId).then((prefs) => {
       if (mounted) setUserPreferences(prefs);
     });
+
+    // Sincronizar silenciosamente la suscripción Push del dispositivo si el navegador ya concedió permiso
+    syncPushSubscriptionInBackground(currentUser, activeFarmaciaId).catch(() => {});
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        syncPushSubscriptionInBackground(currentUser, activeFarmaciaId).catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    window.addEventListener("focus", handleVisibilityOrFocus);
+
     return () => {
       mounted = false;
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
     };
   }, [currentUser?.id, activeFarmaciaId]);
 
   // Suscripción en tiempo real a notificaciones de la sede (Firestore + eventos locales)
   useEffect(() => {
-    setNotifications(loadLocalNotificationsStream(activeFarmaciaId));
+    const initialLocal = loadLocalNotificationsStream(activeFarmaciaId);
+    initialLocal.forEach((n) => {
+      if (n && n.id) knownRemoteNotifIdsRef.current.add(n.id);
+    });
+    setNotifications(initialLocal);
 
     const handleLocalStreamEvent = (ev: Event) => {
       const customEv = ev as CustomEvent<{ sedeId: string; items: NotificacionSistema[] }>;
       if (customEv.detail?.sedeId === activeFarmaciaId && Array.isArray(customEv.detail.items)) {
+        customEv.detail.items.forEach((n) => {
+          if (n && n.id) knownRemoteNotifIdsRef.current.add(n.id);
+        });
         setNotifications(customEv.detail.items);
       }
     };
@@ -565,6 +593,23 @@ export default function App() {
           if (snap.exists()) {
             const remoteItems = snap.data()?.items;
             if (Array.isArray(remoteItems)) {
+              const nowTs = Date.now();
+              const newlyArrived: NotificacionSistema[] = [];
+
+              for (const item of remoteItems as NotificacionSistema[]) {
+                if (!item || !item.id) continue;
+                const isKnown = knownRemoteNotifIdsRef.current.has(item.id);
+                knownRemoteNotifIdsRef.current.add(item.id);
+
+                if (
+                  !isKnown &&
+                  (initialNotifLoadDoneRef.current || Math.abs(nowTs - Number(item.timestamp || 0)) < 45000)
+                ) {
+                  newlyArrived.push(item);
+                }
+              }
+              initialNotifLoadDoneRef.current = true;
+
               setNotifications((prev) => {
                 const map = new Map<string, NotificacionSistema>();
                 for (const item of [...remoteItems, ...prev]) {
@@ -597,7 +642,53 @@ export default function App() {
                 } catch {}
                 return merged;
               });
+
+              // Si llegaron notificaciones nuevas (ej. de otro usuario o mientras la pestaña estaba minimizada / en segundo plano),
+              // mostrar el aviso flotante y disparar la notificación nativa del sistema operativo vía Service Worker
+              if (currentUser && newlyArrived.length > 0) {
+                const devInfo = detectCurrentDeviceInfo();
+                const pushChannel = devInfo.deviceType === "mobile" ? "pushMobile" : "pushDesktop";
+                const isBackgroundOrUnfocused =
+                  typeof document !== "undefined" &&
+                  (document.visibilityState === "hidden" || !document.hasFocus());
+
+                for (const incoming of newlyArrived) {
+                  if (
+                    !shownFacebookToastIdsRef.current.has(incoming.id) &&
+                    shouldUserReceiveNotification(currentUser, userPreferences, incoming, "inApp")
+                  ) {
+                    shownFacebookToastIdsRef.current.add(incoming.id);
+                    setFacebookToastNotif(incoming);
+                    if (facebookToastTimerRef.current) clearTimeout(facebookToastTimerRef.current);
+                    facebookToastTimerRef.current = setTimeout(() => {
+                      setFacebookToastNotif((curr) => (curr?.id === incoming.id ? null : curr));
+                    }, 7000);
+                  }
+
+                  const isFromAnotherUser =
+                    !incoming.usuarioOrigenId || incoming.usuarioOrigenId !== currentUser.id;
+
+                  if (
+                    (isBackgroundOrUnfocused || isFromAnotherUser) &&
+                    shouldUserReceiveNotification(currentUser, userPreferences, incoming, pushChannel)
+                  ) {
+                    triggerLocalServiceWorkerNotification({
+                      title: incoming.titulo,
+                      body: incoming.mensaje,
+                      notificationId: incoming.id,
+                      targetTab: incoming.targetTab,
+                      targetRecordId: incoming.targetRecordId,
+                      targetProductCode: incoming.targetProductCode,
+                      targetFilter: incoming.targetFilter,
+                      requireInteraction:
+                        incoming.prioridad === "critica" || incoming.prioridad === "alta"
+                    }).catch(() => {});
+                  }
+                }
+              }
             }
+          } else {
+            initialNotifLoadDoneRef.current = true;
           }
         },
         () => {}
@@ -608,6 +699,7 @@ export default function App() {
       const customEv = ev as CustomEvent<NotificacionSistema>;
       const incoming = customEv.detail;
       if (!incoming || !incoming.id || incoming.sedeId !== activeFarmaciaId) return;
+      knownRemoteNotifIdsRef.current.add(incoming.id);
       if (shownFacebookToastIdsRef.current.has(incoming.id)) return;
       if (currentUser && shouldUserReceiveNotification(currentUser, userPreferences, incoming, "inApp")) {
         shownFacebookToastIdsRef.current.add(incoming.id);
@@ -3207,6 +3299,65 @@ export default function App() {
     playSound("click");
   };
 
+  // Limpiar por completo el formulario de Registro de Entrada de Productos (sin afectar la base de datos)
+  const handleClearProductRegistrationForm = () => {
+    const hasEnteredData =
+      invoiceNum.trim() !== "" ||
+      invoiceSupplier.trim() !== "" ||
+      invoiceIncluirEn606 ||
+      invoiceRncSuplidor.trim() !== "" ||
+      invoiceNcfCompra.trim() !== "" ||
+      invoiceItbisFacturado.trim() !== "" ||
+      newProdCode.trim() !== "" ||
+      newProdName.trim() !== "" ||
+      newProdDesc.trim() !== "" ||
+      newProdLotNum.trim() !== "" ||
+      newProdLotLocation.trim() !== "" ||
+      newProdLotQty.trim() !== "" ||
+      newProdLotQtyF.trim() !== "" ||
+      newProdLotPrice.trim() !== "" ||
+      newProdLotExpDate.trim() !== "" ||
+      newProdLotPhysExpDate.trim() !== "" ||
+      newProdPhotos.length > 0 ||
+      pendingEntryItems.length > 0;
+
+    if (hasEnteredData) {
+      const confirmed = window.confirm(
+        "¿Estás seguro de que deseas limpiar todo el formulario de registro de productos? Se borrarán los datos escritos en los campos actuales (no se eliminará ningún producto ya guardado en la base de datos)."
+      );
+      if (!confirmed) return;
+    }
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    setInvoiceNum("");
+    setInvoiceDate(todayStr);
+    setInvoiceSupplier("");
+    setInvoiceIncluirEn606(false);
+    setInvoiceRncSuplidor("");
+    setInvoiceNcfCompra("");
+    setInvoiceItbisFacturado("");
+    setInvoiceTipoBienes606("09");
+    setInvoiceFormaPago606("04");
+    setNewProdCode("");
+    setNewProdName("");
+    setNewProdDesc("");
+    setNewProdLotNum("");
+    setNewProdLotLocation("");
+    setNewProdLotQty("");
+    setNewProdLotQtyF("");
+    setNewProdLotPrice("");
+    setNewProdLotExpDate("");
+    setNewProdLotPhysExpDate("");
+    setNewProdPhoto("");
+    setPendingNewProdPhoto(null);
+    setNewProdPhotos([]);
+    setNewProdPhotoProductCode(null);
+    setShowNameSuggestions(false);
+    setPendingEntryItems([]);
+    playSound("click");
+    showToast("Formulario de registro de productos limpiado.");
+  };
+
   // Confirm entire invoice entry (Section 3 Footer of Image 3)
   const handleAddProductSubmit = async () => {
     if (confirmingEntry) return;
@@ -3602,7 +3753,7 @@ export default function App() {
     }
 
     const stockSistema = Number(lot.cantidad || 0);
-    const stockFisico = Number(lot.cantidadF || 0);
+    const stockFisico = getEffectivePhysicalStock(lot);
     const maxAvailableBoth = Math.min(stockSistema, stockFisico);
 
     if (orderSelectedQuantity <= 0) {
@@ -3664,7 +3815,7 @@ export default function App() {
       const prod = products.find((p) => p.codigo === entry.productCode);
       const lot = prod?.lotes.find((l) => l.id === entry.loteId);
       const stockSistema = lot ? Number(lot.cantidad || 0) : 0;
-      const stockFisico = lot ? Number(lot.cantidadF || 0) : 0;
+      const stockFisico = lot ? getEffectivePhysicalStock(lot) : 0;
       if (!prod || !lot || entry.totalQty <= 0 || entry.totalQty > stockSistema || entry.totalQty > stockFisico) {
         playSound("negative");
         showToast(
@@ -3690,7 +3841,7 @@ export default function App() {
               nextLotes = nextLotes.map((l) => {
                 if (l.id === item.loteId) {
                   const nextQty = Math.max(0, Number(l.cantidad || 0) - item.cantidadAprobada);
-                  const nextQtyF = Math.max(0, Number(l.cantidadF || 0) - item.cantidadAprobada);
+                  const nextQtyF = Math.max(0, getEffectivePhysicalStock(l) - item.cantidadAprobada);
                   return { ...l, cantidad: nextQty, cantidadF: nextQtyF };
                 }
                 return l;
@@ -3761,7 +3912,7 @@ export default function App() {
             }
 
             const serverSistema = Number(targetLot.cantidad || 0);
-            const serverFisico = Number(targetLot.cantidadF || 0);
+            const serverFisico = getEffectivePhysicalStock(targetLot);
             const reqQty = Number(item.cantidadAprobada || 0);
 
             if (reqQty <= 0 || reqQty > serverSistema || reqQty > serverFisico) {
@@ -3771,7 +3922,7 @@ export default function App() {
             }
 
             targetLot.cantidad = serverSistema - reqQty;
-            targetLot.cantidadF = serverFisico - reqQty;
+            targetLot.cantidadF = Math.max(0, serverFisico - reqQty);
           }
 
           // Escribir los productos actualizados y los movimientos de salida atómicamente
@@ -5850,11 +6001,19 @@ export default function App() {
                     <div className="pt-1">
                       <ProductPhotosEditor images={newProdPhotos} onChange={setNewProdPhotos} />
                     </div>
-                    <div className="pt-2 flex justify-end">
+                    <div className="pt-2 flex flex-col sm:flex-row items-center justify-end gap-2.5">
+                      <button
+                        type="button"
+                        onClick={handleClearProductRegistrationForm}
+                        className="w-full sm:w-auto px-4 py-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 active:scale-95 text-slate-700 font-extrabold text-xs uppercase tracking-wider transition flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <RefreshCw className="w-4 h-4 text-slate-500" />
+                        <span>Limpiar formulario</span>
+                      </button>
                       <button
                         type="button"
                         onClick={handleAddPendingEntryItem}
-                        className="px-5 py-3 bg-teal-900 hover:bg-teal-800 active:scale-95 text-white font-extrabold text-xs uppercase tracking-wider rounded-xl transition flex items-center gap-2 shadow-sm cursor-pointer"
+                        className="w-full sm:w-auto px-5 py-3 bg-teal-900 hover:bg-teal-800 active:scale-95 text-white font-extrabold text-xs uppercase tracking-wider rounded-xl transition flex items-center justify-center gap-2 shadow-sm cursor-pointer"
                       >
                         <Plus className="w-4 h-4" />
                         <span>+ AÑADIR A LA LISTA DE ENTRADA</span>
@@ -5943,15 +6102,25 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Pie del Modal (Imagen 3: Cerrar + CONFIRMAR ENTRADA (X PRODUCTOS)) */}
+                {/* Pie del Modal (Imagen 3: Cerrar + Limpiar formulario + CONFIRMAR ENTRADA (X PRODUCTOS)) */}
                 <div className="px-6 py-4 border-t border-slate-200 bg-white flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setShowProductAdd(false)}
-                    className="w-full sm:w-auto px-6 py-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-extrabold text-xs transition cursor-pointer"
-                  >
-                    Cerrar
-                  </button>
+                  <div className="flex flex-col sm:flex-row items-center gap-2.5 w-full sm:w-auto">
+                    <button
+                      type="button"
+                      onClick={() => setShowProductAdd(false)}
+                      className="w-full sm:w-auto px-6 py-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-extrabold text-xs transition cursor-pointer"
+                    >
+                      Cerrar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleClearProductRegistrationForm}
+                      className="w-full sm:w-auto px-5 py-3 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-extrabold text-xs transition flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-amber-700" />
+                      <span>Limpiar formulario</span>
+                    </button>
+                  </div>
 
                   <button
                     type="button"

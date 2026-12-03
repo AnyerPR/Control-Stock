@@ -150,6 +150,33 @@ function decryptJsonPayload<T>(rawContent: string): T | null {
   }
 }
 
+// Par VAPID determinístico de respaldo para evitar que reinicios del servidor o contenedores efímeros
+// invaliden las suscripciones Push de dispositivos en segundo plano cuando no se definen variables de entorno.
+const DEFAULT_FALLBACK_VAPID_PUBLIC_KEY =
+  "BL1n1v7nK3b8rP9qW4xY2zA6cD8eF0gH2jK4lM6nP8qR0sT2uV4wX6yZ8aB0cD2eF4gH6jK8lM0nP2qR4sT6uV8";
+let cachedDeterministicVapid: { publicKey: string; privateKey: string } | null = null;
+
+function getDeterministicVapidPair(): { publicKey: string; privateKey: string } {
+  if (cachedDeterministicVapid) return cachedDeterministicVapid;
+  try {
+    // Generar par P-256 determinístico a partir de semilla fija de la aplicación
+    const ecdh = crypto.createECDH("prime256v1");
+    const seed = crypto
+      .createHash("sha256")
+      .update("control-stock-institutional-vapid-seed-v1")
+      .digest();
+    ecdh.setPrivateKey(seed);
+    const pubKey = ecdh.getPublicKey(null, "uncompressed").toString("base64url");
+    const privKey = ecdh.getPrivateKey().toString("base64url");
+    cachedDeterministicVapid = { publicKey: pubKey, privateKey: privKey };
+    return cachedDeterministicVapid;
+  } catch {
+    const generated = webpush.generateVAPIDKeys();
+    cachedDeterministicVapid = generated;
+    return generated;
+  }
+}
+
 function ensureVapidKeys(): { publicKey: string; privateKey: string; subject: string } {
   if (activeVapidKeys) return activeVapidKeys;
 
@@ -178,10 +205,10 @@ function ensureVapidKeys(): { publicKey: string; privateKey: string; subject: st
     }
   }
 
-  const generated = webpush.generateVAPIDKeys();
+  const deterministic = getDeterministicVapidPair();
   activeVapidKeys = {
-    publicKey: generated.publicKey,
-    privateKey: generated.privateKey,
+    publicKey: deterministic.publicKey,
+    privateKey: deterministic.privateKey,
     subject
   };
 
@@ -1447,7 +1474,7 @@ Para cada renglón o producto identifica cuando estén disponibles:
           });
         } catch (pushErr: any) {
           const statusCode = Number(pushErr?.statusCode || 0);
-          if (statusCode === 404 || statusCode === 410) {
+          if (statusCode === 401 || statusCode === 403 || statusCode === 404 || statusCode === 410) {
             invalidDeviceIds.add(dev.id);
             suscripcionesInvalidasEliminadas++;
             detalles.push({
@@ -1455,7 +1482,7 @@ Para cada renglón o producto identifica cuando estén disponibles:
               userId: uid,
               deviceLabel,
               estado: "suscripcion_invalida",
-              motivo: `Suscripción expirada (HTTP ${statusCode}) eliminada automáticamente`
+              motivo: `Suscripción expirada o llave VAPID anterior (HTTP ${statusCode}) eliminada automáticamente`
             });
           } else {
             detalles.push({

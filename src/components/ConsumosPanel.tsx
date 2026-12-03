@@ -25,6 +25,7 @@ import {
   formatDepartamentoNombre,
   getCanonicalDepartamentoId,
   getCanonicalDepartamentoKey,
+  getEffectivePhysicalStock,
   getPersonalPorDepartamento,
   getResponsablesTitularesPorDepartamento,
   loadLocalConsumos,
@@ -920,7 +921,7 @@ export default function ConsumosPanel({
 
   const getLotAvailableStock = (productoCodigo: string, lot: Lote): number => {
     const sis = Number(lot.cantidad || 0);
-    const fis = lot.cantidadF !== undefined ? Number(lot.cantidadF) : sis;
+    const fis = getEffectivePhysicalStock(lot);
     const baseAvail = Math.min(sis, fis);
     const reserved = getDraftReservedForLot(productoCodigo, lot.id);
     return Math.max(0, baseAvail - reserved);
@@ -1034,7 +1035,7 @@ export default function ConsumosPanel({
 
     const maxLotAvail = Math.min(
       Number(lot.cantidad || 0),
-      lot.cantidadF !== undefined ? Number(lot.cantidadF) : Number(lot.cantidad || 0)
+      getEffectivePhysicalStock(lot)
     );
     const maxForThisRow = Math.max(0, maxLotAvail - otherRowsReserved);
 
@@ -1313,7 +1314,43 @@ export default function ConsumosPanel({
 
   // Pre-validación para abrir el resumen previo a confirmar
   const handleOpenConfirmPreview = () => {
-    if (draftItems.length === 0) {
+    let workingItems = draftItems;
+
+    // Si el usuario seleccionó un producto, lote y cantidad en el paso 2 y presionó directamente "Confirmar consumo"
+    // sin haber hecho clic antes en "+ Agregar", incorporarlo automáticamente al borrador para no bloquear el flujo
+    if (workingItems.length === 0 && selectedProductObj && selectedLotObj) {
+      const qty = Number(cantidadInput || 0);
+      const available = getLotAvailableStock(selectedProductObj.codigo, selectedLotObj);
+      if (qty > 0 && qty <= available) {
+        const prodCatInfo = getProductCatalogInfo(selectedProductObj);
+        const price = Number(selectedLotObj.precio || 0);
+        const autoItem: ConsumoItem = {
+          id: `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          productoCodigo: selectedProductObj.codigo,
+          productoNombre: selectedProductObj.nombre,
+          descripcion: selectedProductObj.descripcion,
+          catalogId: prodCatInfo.id,
+          catalogNombre: prodCatInfo.nombre,
+          loteId: selectedLotObj.id,
+          numeroLote: selectedLotObj.numeroLote,
+          loteFisico: selectedLotObj.loteFisico,
+          fechaVencimiento: selectedLotObj.fechaVencimiento,
+          cantidadEntregada: qty,
+          precioUnitario: price,
+          subtotal: Number((qty * price).toFixed(2))
+        };
+        workingItems = [autoItem];
+        setDraftItems(workingItems);
+      } else if (qty > available) {
+        playSound("negative");
+        showToast(
+          `Cantidad superior al stock disponible en el lote ${selectedLotObj.numeroLote}. Disponible real: ${available} und.`
+        );
+        return;
+      }
+    }
+
+    if (workingItems.length === 0) {
       playSound("negative");
       showToast("Agregue al menos un producto o insumo antes de confirmar el consumo.");
       return;
@@ -1359,7 +1396,7 @@ export default function ConsumosPanel({
       tipoConsumo: selectedTipoConsumoObj,
       destinoExternoInstitucion,
       destinoExternoPersona,
-      items: draftItems,
+      items: workingItems,
       productosInventario: products,
       esAdmin: isAdmin,
       asignacionEspecialAdmin,
@@ -1435,7 +1472,33 @@ export default function ConsumosPanel({
       setShowSelectDeptModal(true);
       return;
     }
-    if (!selectedResponsableObj || !selectedTipoConsumoObj) return;
+
+    // Resolver de forma resiliente el responsable y tipo de consumo para evitar retornos silenciosos
+    const resolvedResp =
+      selectedResponsableObj ||
+      responsables.find((r) => r.id === selectedResponsableId && r.activo !== false) ||
+      getPersonalPorDepartamento(responsables, selectedDepartamento)[0] ||
+      null;
+
+    if (!resolvedResp) {
+      setShowConfirmPreview(false);
+      setModalSelectedDept(selectedDepartamento);
+      setShowModalNuevoRespForm(true);
+      setShowSelectDeptModal(true);
+      playSound("negative");
+      showToast("Seleccione o registre un responsable del departamento para confirmar el consumo.");
+      return;
+    }
+
+    const resolvedTipoConsumo =
+      selectedTipoConsumoObj ||
+      tiposConsumo[0] || {
+        id: "tipo-interno",
+        nombre: "Consumo Interno",
+        categoria: "Interno" as const,
+        requiereDestinoExterno: false,
+        activo: true
+      };
 
     submitLockRef.current = true;
     setSubmittingConsumo(true);
@@ -1467,9 +1530,9 @@ export default function ConsumosPanel({
         periodo: activePeriod,
         departamentoId: deptObj?.id,
         departamentoNombre: selectedDepartamento,
-        responsable: selectedResponsableObj,
+        responsable: resolvedResp,
         asignacionEspecialAdmin,
-        tipoConsumo: selectedTipoConsumoObj,
+        tipoConsumo: resolvedTipoConsumo,
         destinoExternoInstitucion: isConsumoExterno ? destinoExternoInstitucion : undefined,
         destinoExternoPersona: isConsumoExterno ? destinoExternoPersona : undefined,
         catalogId: resolvedCatalogId,
@@ -3197,7 +3260,10 @@ export default function ConsumosPanel({
 
                   <button
                     type="button"
-                    disabled={draftItems.length === 0 || submittingConsumo}
+                    disabled={
+                      (draftItems.length === 0 && (!selectedProductObj || !selectedLotObj)) ||
+                      submittingConsumo
+                    }
                     onClick={handleOpenConfirmPreview}
                     className="w-full sm:w-auto px-6 py-3 rounded-xl bg-teal-500 hover:bg-teal-400 disabled:bg-slate-700 disabled:text-slate-400 text-slate-950 font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition active:scale-95 cursor-pointer shadow-md"
                   >

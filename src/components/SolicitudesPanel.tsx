@@ -22,6 +22,7 @@ import {
 import {
   ensureDefaultTiposConsumoPresent,
   ensureLicIrisAybarPresent,
+  getEffectivePhysicalStock,
   getPersonalPorDepartamento,
   getResponsablesTitularesPorDepartamento,
   loadLocalConsumos,
@@ -678,7 +679,7 @@ export default function SolicitudesPanel({ currentUser, activePeriod, showToast,
       if (!isReplenishmentItem) {
         const prod = products?.find((p) => p.codigo === item.productoCodigo);
         const totalSys = prod?.lotes?.reduce((acc, l) => acc + Number(l.cantidad || 0), 0) || 0;
-        const totalPhys = prod?.lotes?.reduce((acc, l) => acc + Number(l.cantidadF || 0), 0) || 0;
+        const totalPhys = prod?.lotes?.reduce((acc, l) => acc + getEffectivePhysicalStock(l), 0) || 0;
         const maxAvailableBoth = Math.min(totalSys, totalPhys);
         if (!prod || item.cantidadSolicitada > totalSys || item.cantidadSolicitada > totalPhys) {
           playSound("negative");
